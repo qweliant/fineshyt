@@ -273,10 +273,21 @@ mix fineshyt.exif_backfill --source /Volumes/Photos/originals
 When you've rated enough and the projects have names, export the approved photos:
 
 ```bash
-cd orchestrator && mix fineshyt.export --target /path/to/blog/photos
+cd orchestrator && mix fineshyt.export --collection flowers
+cd orchestrator && mix fineshyt.export --collection flowers --min-rating 4
 ```
 
-Approved means you've rated it *and* one of: rating ≥ 4, chef's-picked, or `preference_score` meets the match threshold. Unrated photos never export — the whole point is that you had an opinion about it first. Export is additive, existing files don't get touched, and a `photos.json` manifest gets written alongside the images with filename, tags, mood, `preference_score`, `user_rating`, `manual_match`, and project name. Your blog reads from that.
+This writes a **staging directory** — by default `~/Exports/fineshyt/<collection>/` — containing web-ready WebP derivatives plus a single `manifest.json`. The consuming site then pulls from a path you hand it; fineshyt never learns where that site lives, and originals never leave this repo.
+
+A collection is a `project` name, matched by slug: `--collection flowers` finds the project you typed as `Flowers`. Only `curation_status = "complete"` rows export — `rejected` is a soft-delete and re-publishing it would undo a deletion.
+
+Derivatives: WebP, longest edge ≤ 2400 at quality 80, plus a ≤ 600 thumb at 75. Never upscaled. All metadata stripped — no GPS, no camera serials, because these are going somewhere public.
+
+Every photo needs a `subject`: that string becomes the `alt` text, and the export **fails that photo and exits non-zero** rather than fall back to a filename. `IMG_2168.jpeg` read aloud as "IMG 2168" is not alt text. The rest of the batch still exports, so one blank subject costs you one photo, not the run.
+
+Requires `cwebp` (`brew install webp`). Nothing else — no ai_worker, no llama-server.
+
+The manifest schema (`fineshyt.export/v1`) is a contract shared with the consuming site; it is specified in `docs/fineshyt-bridge.md` in the blog repo. Do not change the shape on one side only.
 
 ## Running it
 
@@ -390,7 +401,7 @@ Every target above honours `DATABASE_PATH`, so `DATABASE_PATH=/tmp/scratch.db ma
 
 | Target | What it does |
 | --- | --- |
-| `make export TARGET=/path/to/dir` | Run `mix fineshyt.export --target $(TARGET)` to write approved photos + `photos.json` manifest into the given directory. |
+| `make export COLLECTION=flowers [OUT=/path] [MIN_RATING=4]` | Run `mix fineshyt.export` to write WebP derivatives + `manifest.json` into a staging dir (default `~/Exports/fineshyt/<collection>/`). |
 
 **Desktop shell** (experimental, lives on the `experimental-tauri-native` branch):
 
