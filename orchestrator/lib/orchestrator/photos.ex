@@ -1394,11 +1394,14 @@ defmodule Orchestrator.Photos do
   ## Returns
 
     * `{:ok, %{file_path: String.t(), source: String.t(), project: String.t() | nil}}`
+    * `{:error, :not_found}` — row already gone (e.g. retried from another tab)
+    * `{:error, Ecto.Changeset.t()}` — delete failed
   """
   def retry_failed(id) do
-    photo = get_photo!(id)
-    {:ok, _} = Repo.delete(photo)
-    {:ok, %{file_path: photo.file_path, source: photo.source || "local", project: photo.project}}
+    with %Photo{} = photo <- Repo.get(Photo, id) || {:error, :not_found},
+         {:ok, _} <- Repo.delete(photo) do
+      {:ok, %{file_path: photo.file_path, source: photo.source || "local", project: photo.project}}
+    end
   end
 
   @doc """

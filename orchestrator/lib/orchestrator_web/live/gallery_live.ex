@@ -467,21 +467,29 @@ defmodule OrchestratorWeb.GalleryLive do
   def handle_event("retry_all_failed", _params, socket) do
     failed = Photos.list_photos(filter: :failed, page: 1)
 
-    Enum.each(failed, fn photo ->
-      ref = System.unique_integer([:positive]) |> to_string()
-      Photos.retry_failed(photo.id)
+    requeued =
+      Enum.count(failed, fn photo ->
+        case Photos.retry_failed(photo.id) do
+          {:ok, %{file_path: fp, source: source, project: project}} ->
+            ref = System.unique_integer([:positive]) |> to_string()
 
-      Orchestrator.Workers.AiCurationWorker.new(%{
-        "file_path" => photo.file_path,
-        "ref" => ref,
-        "source" => photo.source || "local",
-        "project" => photo.project
-      })
-      |> Oban.insert()
-    end)
+            Orchestrator.Workers.AiCurationWorker.new(%{
+              "file_path" => fp,
+              "ref" => ref,
+              "source" => source,
+              "project" => project
+            })
+            |> Oban.insert()
+
+            true
+
+          {:error, _} ->
+            false
+        end
+      end)
 
     {:noreply,
-     socket |> put_flash(:info, "Re-queued #{length(failed)} failed photos.") |> load_photos()}
+     socket |> put_flash(:info, "Re-queued #{requeued} failed photos.") |> load_photos()}
   end
 
   # ── multi-select & bulk ───────────────────────────────────────────────────
