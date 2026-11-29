@@ -147,7 +147,6 @@ defmodule OrchestratorWeb.LogsLive do
     end
   end
 
-  defp status_class(nil), do: "text-gray-400 border-gray-300"
   defp status_class(s) when s >= 500, do: "text-red-700 border-red-400"
   defp status_class(s) when s >= 400, do: "text-amber-700 border-amber-400"
   defp status_class(_), do: "text-gray-500 border-gray-300"

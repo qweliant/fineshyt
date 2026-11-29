@@ -808,23 +808,6 @@ defmodule OrchestratorWeb.GalleryLive do
     {:noreply, refresh_groups(socket)}
   end
 
-  defp toggle_burst_keep(socket, group_id, photo_id) do
-    keeps = socket.assigns.burst_keeps
-    current = Map.get(keeps, group_id, MapSet.new())
-
-    new_set =
-      if MapSet.member?(current, photo_id),
-        do: MapSet.delete(current, photo_id),
-        else: MapSet.put(current, photo_id)
-
-    keeps =
-      if MapSet.size(new_set) == 0,
-        do: Map.delete(keeps, group_id),
-        else: Map.put(keeps, group_id, new_set)
-
-    assign(socket, :burst_keeps, keeps)
-  end
-
   def handle_event("reject_frame", %{"id" => id}, socket) do
     Photos.reject_photo(String.to_integer(id))
 
@@ -934,6 +917,23 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   # Inspector state helpers ------------------------------------------------
+
+  defp toggle_burst_keep(socket, group_id, photo_id) do
+    keeps = socket.assigns.burst_keeps
+    current = Map.get(keeps, group_id, MapSet.new())
+
+    new_set =
+      if MapSet.member?(current, photo_id),
+        do: MapSet.delete(current, photo_id),
+        else: MapSet.put(current, photo_id)
+
+    keeps =
+      if MapSet.size(new_set) == 0,
+        do: Map.delete(keeps, group_id),
+        else: Map.put(keeps, group_id, new_set)
+
+    assign(socket, :burst_keeps, keeps)
+  end
 
   defp update_inspector(socket, _fun) when socket.assigns.inspect_state == nil, do: socket
 

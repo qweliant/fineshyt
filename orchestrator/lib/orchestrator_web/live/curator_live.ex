@@ -367,7 +367,7 @@ defmodule OrchestratorWeb.CuratorLive do
             <% else %>
               <button
                 type="submit"
-                disabled={@dir_path == "" or @status == :ingesting}
+                disabled={@dir_path == ""}
                 class="font-sans text-xs uppercase tracking-[0.3em] bg-[#111111] text-[#fcfbf9] px-10 py-3.5 hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
               >
                 {if @status == :done, do: "Ingest Again →", else: "Ingest →"}
