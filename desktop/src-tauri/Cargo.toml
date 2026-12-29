@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Fineshyt desktop shell — Tauri 2.x webview wrapping the Phoenix LiveView UI"
 authors = ["Qwelian D. Tanner"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.89" # File::try_lock
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

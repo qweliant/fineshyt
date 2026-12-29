@@ -13,7 +13,7 @@ defmodule Orchestrator.Workers.AiCurationWorker do
 
   ## Flow
 
-    1. Copy the source file into `priv/static/uploads/` (skipped when the
+    1. Copy the source file into the uploads dir (skipped when the
        source already lives there).
     2. Short-circuit if `Orchestrator.Photos.already_processed?/1` says
        this file is already complete or rejected.
@@ -93,12 +93,11 @@ defmodule Orchestrator.Workers.AiCurationWorker do
     # Always safe: read-only file ops, never modifies the original.
     sidecar_meta = read_sidecar(source_path)
 
-    uploads_dir = Path.join([:code.priv_dir(:orchestrator), "static", "uploads"])
-    dest = Path.join(uploads_dir, basename)
+    dest = Orchestrator.Uploads.path(basename)
 
     result =
       try do
-        File.mkdir_p!(uploads_dir)
+        File.mkdir_p!(Path.dirname(dest))
         if file_path != dest, do: File.cp!(file_path, dest)
 
         if Photos.already_processed?(dest) do

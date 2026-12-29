@@ -3,6 +3,7 @@ defmodule OrchestratorWeb.CuratorLive do
 
   import Ecto.Query
 
+  alias Orchestrator.FolderPicker
   alias Orchestrator.Repo
   alias Orchestrator.Workers.LocalBatchImportWorker
 
@@ -50,6 +51,8 @@ defmodule OrchestratorWeb.CuratorLive do
       socket
       |> assign(:status, if(pending > 0, do: :ingesting, else: :idle))
       |> assign(:dir_path, "")
+      |> assign(:can_browse, FolderPicker.available?())
+      |> assign(:suggested_paths, FolderPicker.suggestions())
       |> assign(:sample, 50)
       |> assign(:project, "")
       |> assign(:import_queued, pending)
@@ -68,13 +71,16 @@ defmodule OrchestratorWeb.CuratorLive do
 
   @impl Phoenix.LiveView
   def handle_event("browse_directory", _params, socket) do
-    case System.cmd(
-           "osascript",
-           ["-e", ~s[POSIX path of (choose folder with prompt "Select a folder to ingest")]],
-           stderr_to_stdout: false
-         ) do
-      {path, 0} -> {:noreply, assign(socket, dir_path: String.trim(path, " /\n"))}
-      _ -> {:noreply, socket}
+    case FolderPicker.pick() do
+      {:ok, path} ->
+        {:noreply, assign(socket, dir_path: path, import_error: nil)}
+
+      :cancelled ->
+        {:noreply, socket}
+
+      :unavailable ->
+        {:noreply,
+         assign(socket, import_error: "No folder dialog on this system. Paste a path instead.")}
     end
   end
 
@@ -287,6 +293,7 @@ defmodule OrchestratorWeb.CuratorLive do
                 </button>
               <% end %>
               <button
+                :if={@can_browse}
                 type="button"
                 phx-click="browse_directory"
                 class="px-4 py-4 font-sans text-[10px] uppercase tracking-widest text-gray-400 hover:text-[#111111] border-l border-gray-200 hover:bg-gray-50 transition-colors shrink-0"
@@ -298,7 +305,7 @@ defmodule OrchestratorWeb.CuratorLive do
 
           <%!-- Quick-access suggestions --%>
           <div class="flex gap-2 mb-8 flex-wrap">
-            <%= for path <- ["/Volumes", "~/Desktop", "~/Downloads", "~/Pictures"] do %>
+            <%= for path <- @suggested_paths do %>
               <button
                 type="button"
                 phx-click="set_path"

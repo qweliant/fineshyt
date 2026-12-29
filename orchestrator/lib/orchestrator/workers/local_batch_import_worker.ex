@@ -20,7 +20,8 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
 
     Logger.info("Starting local ingest from #{dir_path} (sample: #{inspect(sample)})...")
 
-    with {:ok, file_paths} <- scan_directory(dir_path) do
+    # Expand so a hand-typed `~/Pictures` works.
+    with {:ok, file_paths} <- scan_directory(Path.expand(dir_path)) do
       total_found = length(file_paths)
 
       sampled =

@@ -3,6 +3,9 @@
   "bundle": {
     "resources": {
       "../runtime/bin/fineshyt-ai-worker": "bin/fineshyt-ai-worker"
+    },
+    "macOS": {
+      "signingIdentity": "-"
     }
   }
 }

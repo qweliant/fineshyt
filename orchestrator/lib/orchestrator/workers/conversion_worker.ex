@@ -94,21 +94,10 @@ defmodule Orchestrator.Workers.ConversionWorker do
       {:ok, %Req.Response{status: 200, body: %{"jpeg_path" => jpeg_path} = body}} ->
         Logger.info("Converted #{Path.basename(file_path)} → #{Path.basename(jpeg_path)}")
 
-        # `jpeg_path` is the ai_worker's *own* view of the file
-        # (`/app/priv/static/uploads/...`). The worker physically wrote it
-        # into the shared uploads volume, which on the orchestrator side is
-        # `priv/static/uploads` (a symlink to the same host dir in C2 native
-        # mode, the identical bind-mount in full compose mode). So resolve
-        # the file against our own uploads dir by basename — in compose mode
-        # this equals `jpeg_path`; in native mode it maps the container path
-        # to the path we can actually read.
-        local_jpeg_path =
-          Path.join([
-            :code.priv_dir(:orchestrator),
-            "static",
-            "uploads",
-            Path.basename(jpeg_path)
-          ])
+        # `jpeg_path` is the ai_worker's *own* view of the file, which under
+        # Docker is a container path. Both sides share one uploads dir, so
+        # resolve it against ours by basename.
+        local_jpeg_path = Orchestrator.Uploads.path(Path.basename(jpeg_path))
 
         %{
           "file_path" => local_jpeg_path,

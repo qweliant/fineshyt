@@ -33,14 +33,10 @@ config :orchestrator, :ai_worker_url, System.get_env("AI_WORKER_URL", "http://12
 #                  as XMP after curation completes
 config :orchestrator, :sidecar_mode, System.get_env("FINESHYT_SIDECAR_MODE", "read")
 
-# Where converted JPEGs live on disk. AiCurationWorker writes new
-# uploads here; Plug.Static serves /uploads/* from here (via a
-# symlink installed at boot, see Orchestrator.Application). When
-# unset, defaults to the release's priv/static/uploads — fine for
-# native dev but wrong for packaged builds where the release dir
-# is read-only. In Tauri C2 mode the shell points this at the
-# repo's existing uploads dir so the user's photo history is
-# preserved.
+# Where converted JPEGs live on disk; read and served by Orchestrator.Uploads.
+# When unset, defaults to the release's priv/static/uploads, which is fine for
+# native dev but not for packaged builds, whose release dir is read-only. The
+# Tauri shell points this at the per-user app-data dir.
 config :orchestrator, :uploads_dir, System.get_env("STATIC_UPLOADS_DIR")
 
 config :orchestrator, OrchestratorWeb.Endpoint,
@@ -97,15 +93,15 @@ if config_env() == :prod do
 
   config :orchestrator, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
+  # All interfaces (IPv4 + IPv6) by default, which Docker's port publishing needs. The
+  # desktop shell sets 127.0.0.1 so the library isn't exposed to the LAN and
+  # Windows / macOS don't raise a firewall prompt on first launch.
+  {:ok, bind_ip} =
+    System.get_env("PHX_BIND_IP", "::") |> String.to_charlist() |> :inet.parse_address()
+
   config :orchestrator, OrchestratorWeb.Endpoint,
     url: [host: host, port: url_port, scheme: url_scheme],
-    http: [
-      # Enable IPv6 and bind on all interfaces.
-      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
-      # See the documentation on https://hexdocs.pm/bandit/Bandit.html#t:options/0
-      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
-      ip: {0, 0, 0, 0, 0, 0, 0, 0}
-    ],
+    http: [ip: bind_ip],
     secret_key_base: secret_key_base
 
   # ## SSL Support

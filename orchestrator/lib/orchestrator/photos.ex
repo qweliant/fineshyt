@@ -344,7 +344,7 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Return the subset of given basenames whose corresponding `priv/static/uploads`
+  Return the subset of given basenames whose corresponding uploads-dir
   paths already exist in the DB.
 
   Used as a second-pass dedupe alongside `existing_stems/1` for local ingest.
@@ -359,10 +359,7 @@ defmodule Orchestrator.Photos do
     * `MapSet.t(String.t())` — basenames already on disk and recorded.
   """
   def existing_basenames(basenames) do
-    paths =
-      Enum.map(basenames, fn b ->
-        Path.join([:code.priv_dir(:orchestrator), "static", "uploads", b]) |> to_string()
-      end)
+    paths = Enum.map(basenames, &Orchestrator.Uploads.path/1)
 
     Repo.all(
       from p in Photo,
@@ -1400,7 +1397,8 @@ defmodule Orchestrator.Photos do
   def retry_failed(id) do
     with %Photo{} = photo <- Repo.get(Photo, id) || {:error, :not_found},
          {:ok, _} <- Repo.delete(photo) do
-      {:ok, %{file_path: photo.file_path, source: photo.source || "local", project: photo.project}}
+      {:ok,
+       %{file_path: photo.file_path, source: photo.source || "local", project: photo.project}}
     end
   end
 

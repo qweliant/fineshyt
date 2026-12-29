@@ -15,6 +15,10 @@ defmodule OrchestratorWeb.Endpoint do
     websocket: [connect_info: [session: @session_options]],
     longpoll: [connect_info: [session: @session_options]]
 
+  # Converted photos. Resolved per request because the directory is runtime
+  # config and usually lives outside the release (see Orchestrator.Uploads).
+  plug Plug.Static, at: "/uploads", from: {Orchestrator.Uploads, :dir, []}
+
   # Serve at "/" the static files from "priv/static" directory.
   #
   # When code reloading is disabled (e.g., in production),
@@ -24,7 +28,7 @@ defmodule OrchestratorWeb.Endpoint do
     at: "/",
     from: :orchestrator,
     gzip: not code_reloading?,
-    only: OrchestratorWeb.static_paths() ++ ["uploads"],
+    only: OrchestratorWeb.static_paths(),
     raise_on_missing_only: code_reloading?
 
   # Code reloading can be explicitly enabled under the

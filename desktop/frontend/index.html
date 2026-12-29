@@ -126,7 +126,7 @@
 
   <div id="tips" class="tips">
     <p><strong>While you wait —</strong> on a first launch, Fineshyt downloads a
-    vision-language model (~4 GB) that runs entirely on your machine. Nothing
+    vision-language model (~6 GB) that runs entirely on your machine. Nothing
     is sent to a cloud service. Subsequent launches take about 30 seconds.</p>
   </div>
 
@@ -179,9 +179,10 @@
       $meta.style.display = "none";
     }
 
-    // Phoenix poll — once it answers on :4000, navigate. Same logic as before:
-    // window.location.href is bulletproof in WKWebView where Rust-side
-    // navigates have been flaky.
+    // Phoenix poll — once it answers on :4000, navigate. window.location.href
+    // is bulletproof in WKWebView where Rust-side navigates have been flaky.
+    // Only called once Rust reports `ready`: polling from the start would
+    // navigate to any unrelated server that happens to be on :4000.
     async function pollAndNavigate() {
       while (true) {
         try {
@@ -201,7 +202,7 @@
       while (!window.__TAURI__ && Date.now() - start < 3000) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      if (!window.__TAURI__?.event?.listen) return;
+      if (!window.__TAURI__?.event?.listen) return pollAndNavigate();
       const { listen } = window.__TAURI__.event;
 
       // Register live listeners FIRST so we don't miss anything that fires
@@ -215,33 +216,24 @@
         showError(String(e.payload || "unknown error"));
       });
 
-      // Race recovery: Rust's startup pipeline runs in parallel with the
-      // webview loading. On the fastest failure paths (e.g. llama-server
-      // not found, fails in ~1s) Rust can emit `services-failed` BEFORE we
-      // got here to register the listener — Tauri's emit is fire-and-forget
-      // with no replay, so the event is lost. Query the state explicitly to
-      // recover any phase/failure that already happened.
-      try {
-        const invoke = window.__TAURI__.core?.invoke || window.__TAURI__.invoke;
-        if (typeof invoke === "function") {
+      // Events are fire-and-forget, so any emitted before the listeners above
+      // were registered are lost. Polling the persisted state covers those,
+      // and is how we learn that Phoenix is up.
+      const invoke = window.__TAURI__.core.invoke;
+      while (true) {
+        try {
           const state = await invoke("get_startup_state");
-          if (state?.failure) {
-            showError(String(state.failure));
-            return;
-          }
-          if (state?.phase_label) {
-            setPhase(state.phase_label, state.phase_detail);
-          }
+          if (state.failure) return showError(state.failure);
+          if (state.ready) return pollAndNavigate();
+          if (state.phase_label) setPhase(state.phase_label, state.phase_detail);
+        } catch (err) {
+          console.warn("get_startup_state failed:", err);
         }
-      } catch (err) {
-        // Non-fatal — live listeners will pick up future events. We just
-        // can't recover ones that already fired.
-        console.warn("get_startup_state failed:", err);
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
       }
     }
 
     setupTauriListeners();
-    pollAndNavigate();
   </script>
 </body>
 </html>

@@ -16,10 +16,10 @@
 //!
 //!   1. Spawn the PyApp ai_worker launcher; spawn `llama-server` (both
 //!      bind their own ports; they initialise in parallel).
-//!   2. TCP-poll both ports until each is listening. First launch of the
-//!      ai_worker pip-installs deps into a per-user venv (a few minutes
-//!      on a cold machine); first launch of llama-server downloads the
-//!      vision GGUF (~5–7 GB).
+//!   2. TCP-poll both ports until each is listening, failing early if the
+//!      process dies. First launch of the ai_worker pip-installs deps into
+//!      a per-user venv; first launch of llama-server downloads the vision
+//!      GGUFs (~6 GB) *before* it opens its port.
 //!   3. Resolve the Phoenix release binary via Tauri's resource path
 //!      manager (dev: project layout, bundled: `<App>/Contents/Resources/
 //!      phoenix/bin/server`). Fail fast with a "run `make release` first"
@@ -31,28 +31,29 @@
 //!   6. Spawn `bin/server` as a tracked child process. Stash all `Child`
 //!      handles in Tauri managed state so cleanup can find them.
 //!   7. TCP-poll 127.0.0.1:4000 until Phoenix is listening.
-//!   8. The splash JS already polls Phoenix itself and redirects via
-//!      `window.location.href` — Rust doesn't navigate.
+//!   8. Set `ready` in the startup state; the splash JS sees it and
+//!      redirects via `window.location.href` — Rust doesn't navigate.
 //!
-//! Shutdown sequence on window close: SIGKILL each tracked child
+//! Shutdown sequence on window close or app quit: kill each tracked child
 //! (orchestrator, llama-server, ai_worker) and wait for it to exit.
 //! Erlang's signal handler does a graceful BEAM shutdown; the PyApp
 //! launcher tree is just Python so SIGKILL is fine.
 
-use std::net::TcpStream;
+use std::fs::File;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
 const PHOENIX_HOST: &str = "127.0.0.1";
 const PHOENIX_PORT: u16 = 4000;
 
-/// llama-server (Phase C5) listens on the Ollama-default port so the
-/// existing `LLM_BASE_URL=http://localhost:11434/v1/` config keeps
-/// working without any orchestrator/ai_worker changes.
+/// llama-server (Phase C5) prefers the Ollama-default port. If something
+/// already has it (usually Ollama itself, which autostarts) we pick another;
+/// see `pick_port`.
 const LLAMA_HOST: &str = "127.0.0.1";
 const LLAMA_PORT: u16 = 11434;
 
@@ -71,12 +72,14 @@ const AI_WORKER_LAUNCHER_BUNDLED: &str = "bin/fineshyt-ai-worker.exe";
 #[cfg(not(target_os = "windows"))]
 const AI_WORKER_LAUNCHER_BUNDLED: &str = "bin/fineshyt-ai-worker";
 
-const POLL_TIMEOUT: Duration = Duration::from_secs(180);
-/// Longer fallback for the ai_worker's first launch: PyApp downloads
-/// Python + pip-installs deps (~1 GB) into the per-user venv before
-/// uvicorn binds. After the cache is populated subsequent launches are
-/// seconds.
-const AI_WORKER_POLL_TIMEOUT: Duration = Duration::from_secs(600);
+const PHOENIX_TIMEOUT: Duration = Duration::from_secs(180);
+/// Cap on the ai_worker's first launch: PyApp downloads Python + pip-installs
+/// ~1 GB of deps before uvicorn binds. Generous because `wait_until_listening`
+/// already fails immediately if the process dies.
+const AI_WORKER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// llama-server gets no overall cap, since ~6 GB can take hours on a slow
+/// line. Give up only when the download hasn't grown for this long.
+const LLAMA_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Path of the release binary INSIDE a bundled `.app` (relative to
@@ -118,6 +121,9 @@ struct OrchestratorChild(Mutex<Option<Child>>);
 struct LlamaServerChild(Mutex<Option<Child>>);
 struct AiWorkerChild(Mutex<Option<Child>>);
 
+/// Held for the life of the process; the OS drops the lock even on a crash.
+struct InstanceLock(Mutex<Option<File>>);
+
 /// Last-known startup state, queryable by the splash. Solves the race where
 /// Rust emits `services-failed` or `startup-phase` *before* the JS listener
 /// is registered — Tauri's `emit` is fire-and-forget, so without this, the
@@ -128,6 +134,7 @@ struct StartupState {
     phase_label: Option<String>,
     phase_detail: Option<String>,
     failure: Option<String>,
+    ready: bool,
 }
 
 struct StartupStateLock(Mutex<StartupState>);
@@ -142,6 +149,7 @@ fn main() {
         .manage(OrchestratorChild(Mutex::new(None)))
         .manage(LlamaServerChild(Mutex::new(None)))
         .manage(AiWorkerChild(Mutex::new(None)))
+        .manage(InstanceLock(Mutex::new(None)))
         .manage(StartupStateLock(Mutex::new(StartupState::default())))
         .invoke_handler(tauri::generate_handler![get_startup_state])
         .setup(|app| {
@@ -154,8 +162,15 @@ fn main() {
                 shutdown(window.app_handle());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("fineshyt-desktop: failed to launch tauri app");
+        .build(tauri::generate_context!())
+        .expect("fineshyt-desktop: failed to launch tauri app")
+        .run(|app, event| {
+            // macOS Cmd+Q quits without a CloseRequested, so without this
+            // every service would outlive the app.
+            if matches!(event, tauri::RunEvent::Exit) {
+                shutdown(app);
+            }
+        });
 }
 
 fn run_startup_pipeline(app: &AppHandle) {
@@ -164,6 +179,20 @@ fn run_startup_pipeline(app: &AppHandle) {
         Ok(p) => p,
         Err(e) => {
             emit_failure(app, format!("couldn't find repo root: {e}"));
+            return;
+        }
+    };
+
+    if let Err(e) = preflight(app) {
+        emit_failure(app, e);
+        return;
+    }
+    let ports = match pick_port(AI_WORKER_PORT)
+        .and_then(|ai_worker| Ok(Ports { ai_worker, llama: pick_port(LLAMA_PORT)? }))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            emit_failure(app, format!("Couldn't find a free local port: {e}"));
             return;
         }
     };
@@ -187,13 +216,8 @@ fn run_startup_pipeline(app: &AppHandle) {
         },
     );
     eprintln!("[fineshyt-desktop] startup: spawning ai_worker (PyApp launcher)");
-    match spawn_ai_worker(app, &repo) {
-        Ok(mut child) => {
-            if let Err(e) = verify_alive(&mut child, "ai_worker", AI_WORKER_PORT) {
-                let _ = child.wait();
-                emit_failure(app, e);
-                return;
-            }
+    match spawn_ai_worker(app, &repo, ports) {
+        Ok(child) => {
             *app.state::<AiWorkerChild>().0.lock().unwrap() = Some(child);
         }
         Err(e) => {
@@ -214,31 +238,22 @@ fn run_startup_pipeline(app: &AppHandle) {
         app,
         "Starting vision LLM",
         if first_run_llama {
-            "First launch — downloading the Qwen2.5-Omni-7B model (~4 GB, \
-             5–10 min on a fast connection). It runs entirely on your machine."
+            "First launch — downloading the Qwen2.5-Omni-7B model (~6 GB, \
+             10+ min on a fast connection). It runs entirely on your machine."
         } else {
             "Loading the vision model."
         },
     );
     eprintln!("[fineshyt-desktop] startup: spawning llama-server (vision LLM)");
-    match spawn_llama_server(&app, &repo) {
-        Ok(mut child) => {
-            if let Err(e) = verify_alive(&mut child, "llama-server", LLAMA_PORT) {
-                let _ = child.wait();
-                emit_failure(app, e);
-                return;
-            }
+    match spawn_llama_server(app, &repo, ports.llama) {
+        Ok(child) => {
             *app.state::<LlamaServerChild>().0.lock().unwrap() = Some(child);
         }
         Err(e) => {
             emit_failure(
                 app,
                 format!(
-                    "Couldn't start llama-server. Fineshyt embeds a local vision \
-                     LLM (no Ollama needed); the runtime is provided by the \
-                     `llama.cpp` package.\n\n\
-                     Install it once with `brew install llama.cpp`, then \
-                     re-launch.\n\n\
+                    "Couldn't start llama-server, the local vision LLM.\n\n\
                      Underlying error:\n{e}"
                 ),
             );
@@ -250,38 +265,56 @@ fn run_startup_pipeline(app: &AppHandle) {
     // already spawned. Wait sequentially for each port; total wall time is
     // max(ai_worker_ready, llama_ready), not the sum.
     eprintln!(
-        "[fineshyt-desktop] startup: waiting for ai_worker on {AI_WORKER_HOST}:{AI_WORKER_PORT} \
-         (first launch pip-installs ~1 GB of deps into a per-user venv)"
+        "[fineshyt-desktop] startup: waiting for ai_worker on {AI_WORKER_HOST}:{} \
+         (first launch pip-installs ~1 GB of deps into a per-user venv)",
+        ports.ai_worker
     );
-    if let Err(e) = wait_for_ai_worker() {
-        emit_failure(
-            app,
-            format!(
-                "ai_worker started but never opened port {AI_WORKER_PORT}. On \
-                 first launch PyApp installs Python deps; if the network is \
-                 slow this can take several minutes — try again, or check \
-                 the launcher's logs in the terminal.\n\n\
-                 Underlying error:\n{e}"
-            ),
-        );
+    let ai_worker = app.state::<AiWorkerChild>();
+    let llama = app.state::<LlamaServerChild>();
+    let result = wait_until_listening(&ai_worker.0, "ai_worker", ports.ai_worker, |elapsed| {
+        check_alive(&llama.0, "llama-server")?;
+        if first_run_ai {
+            emit_phase(
+                app,
+                "Installing AI worker",
+                &format!(
+                    "First launch — installing Python dependencies (~1 GB).{}",
+                    if first_run_llama { download_note(app) } else { String::new() }
+                ),
+            );
+        }
+        within(elapsed, AI_WORKER_TIMEOUT)
+    });
+    if let Err(e) = result {
+        emit_failure(app, format!("The AI worker didn't start.\n\n{e}"));
         return;
     }
 
     eprintln!(
-        "[fineshyt-desktop] startup: waiting for llama-server on {LLAMA_HOST}:{LLAMA_PORT} \
-         (first launch downloads ~5–7 GB)"
+        "[fineshyt-desktop] startup: waiting for llama-server on {LLAMA_HOST}:{} \
+         (first launch downloads ~6 GB)",
+        ports.llama
     );
-    if let Err(e) = wait_for_llama_server() {
-        emit_failure(
-            app,
-            format!(
-                "llama-server started but never opened port {LLAMA_PORT}. The \
-                 model is probably still downloading on first launch — try \
-                 again in a few minutes, or watch `make c5-llama-logs` for \
-                 progress.\n\n\
-                 Underlying error:\n{e}"
-            ),
-        );
+    let mut last_size = 0;
+    let mut last_growth = Instant::now();
+    let result = wait_until_listening(&llama.0, "llama-server", ports.llama, |_| {
+        let size = llama_cache_dir(app).map(|d| dir_size(&d)).unwrap_or(0);
+        if size != last_size {
+            last_size = size;
+            last_growth = Instant::now();
+        }
+        if first_run_llama {
+            emit_phase(
+                app,
+                "Downloading vision model",
+                &format!("One-time download, runs entirely on your machine.{}", download_note(app)),
+            );
+        }
+        within(last_growth.elapsed(), LLAMA_STALL_TIMEOUT)
+            .map_err(|_| "The model download has stalled. Check the connection and re-launch.".into())
+    });
+    if let Err(e) = result {
+        emit_failure(app, format!("The vision model didn't start.\n\n{e}"));
         return;
     }
 
@@ -323,7 +356,7 @@ fn run_startup_pipeline(app: &AppHandle) {
         }
     };
 
-    let env = match release_env(app, &repo, &secret) {
+    let env = match release_env(app, &repo, &secret, ports) {
         Ok(e) => e,
         Err(e) => {
             emit_failure(
@@ -371,23 +404,140 @@ fn run_startup_pipeline(app: &AppHandle) {
     eprintln!(
         "[fineshyt-desktop] startup: waiting for Phoenix on {PHOENIX_HOST}:{PHOENIX_PORT}"
     );
-    if let Err(e) = wait_for_phoenix() {
-        emit_failure(
-            app,
-            format!(
-                "Services started, but Phoenix never opened port {PHOENIX_PORT} \
-                 within {}s. Check the orchestrator process output in this \
-                 terminal for the actual error.\n\n\
-                 Underlying error:\n{e}",
-                POLL_TIMEOUT.as_secs()
-            ),
-        );
+    let orchestrator = app.state::<OrchestratorChild>();
+    let result = wait_until_listening(&orchestrator.0, "orchestrator", PHOENIX_PORT, |elapsed| {
+        within(elapsed, PHOENIX_TIMEOUT)
+    });
+    if let Err(e) = result {
+        emit_failure(app, format!("The Fineshyt server didn't start.\n\n{e}"));
         return;
     }
 
-    eprintln!(
-        "[fineshyt-desktop] startup: Phoenix is up; splash will detect and navigate."
-    );
+    eprintln!("[fineshyt-desktop] startup: Phoenix is up; telling the splash to navigate.");
+    app.state::<StartupStateLock>().0.lock().unwrap().ready = true;
+}
+
+/// Ports for the services nobody but us talks to, so they can move freely.
+#[derive(Clone, Copy)]
+struct Ports {
+    ai_worker: u16,
+    llama: u16,
+}
+
+/// Problems worth naming before spawning anything.
+fn preflight(app: &AppHandle) -> Result<(), String> {
+    // A second copy would run a second set of services on the same database.
+    // Phoenix's port can't catch that during a long first-launch download.
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("couldn't resolve app_data_dir: {e}"))?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("couldn't create {}: {e}", data_dir.display()))?;
+    let lock_path = data_dir.join("instance.lock");
+    let lock = File::create(&lock_path)
+        .map_err(|e| format!("couldn't create {}: {e}", lock_path.display()))?;
+    if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return Err("Fineshyt is already running in another window. Close this one.".into());
+    }
+    *app.state::<InstanceLock>().0.lock().unwrap() = Some(lock);
+
+    #[cfg(target_os = "windows")]
+    {
+        // The Erlang, llama.cpp and torch binaries all link against these,
+        // and a clean Windows install doesn't have them.
+        let system32 = system32();
+        let missing: Vec<_> = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"]
+            .into_iter()
+            .filter(|dll| !system32.join(dll).is_file())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Windows is missing the Microsoft Visual C++ runtime ({}).\n\n\
+                 Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe \
+                 and re-launch Fineshyt.",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    if !port_is_free(PHOENIX_PORT) {
+        #[cfg(target_os = "windows")]
+        let hint = format!(
+            "Look for a leftover erl.exe in Task Manager, or find the owner with:\n  \
+             netstat -ano | findstr :{PHOENIX_PORT}"
+        );
+        #[cfg(not(target_os = "windows"))]
+        let hint = format!("Find what's using it with:\n  lsof -nP -iTCP:{PHOENIX_PORT}");
+        return Err(format!(
+            "Port {PHOENIX_PORT} is already in use, and Fineshyt needs it. Another \
+             program or a leftover Fineshyt process has it.\n\n{hint}"
+        ));
+    }
+    Ok(())
+}
+
+/// Connect *and* bind: a bind to 127.0.0.1 can succeed while another process
+/// listens on 0.0.0.0, and a connect alone misses reserved ports.
+fn port_is_free(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err()
+        && TcpListener::bind(addr).is_ok()
+}
+
+/// `preferred` if it's free, otherwise whatever the OS hands out.
+fn pick_port(preferred: u16) -> Result<u16, String> {
+    if port_is_free(preferred) {
+        return Ok(preferred);
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn system32() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+        .join("System32")
+}
+
+/// `Command` for a background service: on Windows, without the console window
+/// a GUI app's console children otherwise each pop up.
+fn quiet_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Service logs. Dev inherits the terminal; an installed app has none, so
+/// each service gets a file, overwritten per launch.
+fn log_path(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    let dir = app.path().app_log_dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{name}.log")))
+}
+
+fn attach_logs(app: &AppHandle, cmd: &mut Command, name: &str) {
+    cmd.stdin(Stdio::null());
+    let files = log_path(app, name)
+        .and_then(|p| File::create(p).ok())
+        .and_then(|f| Some((f.try_clone().ok()?, f)));
+    match files {
+        Some((out, err)) => cmd.stdout(out).stderr(err),
+        None => cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit()),
+    };
 }
 
 fn repo_root() -> Result<PathBuf, String> {
@@ -423,16 +573,13 @@ fn repo_root() -> Result<PathBuf, String> {
 ///     `<install>\resources\` (Tauri's WiX/NSIS layout). Detect via the
 ///     `.exe` suffix on `current_exe`; the `resources` folder sits next
 ///     to the binary.
-///   * **Linux** — for .AppImage, AppRun extracts to a temp dir and
-///     `current_exe` is in `usr/bin/`; resources live in `usr/share/<app>/`.
-///     For .deb installs the layout matches Windows-ish (resources next to
-///     the binary or in `/usr/share/`). We try `./resources/` first and
-///     fall through to the dev layout otherwise.
+///   * **Linux** — both .deb and .AppImage put the binary in `usr/bin/` and
+///     resources in `usr/lib/<productName>/`.
 ///
 /// In dev (`cargo run`) the binary lives at `target/debug/` and we fall
 /// through to the repo's `desktop/runtime/` layout — the same paths
 /// tauri.conf.json's `bundle.resources` points at.
-fn resolve_resource(_app: &AppHandle, rel: &str) -> Result<PathBuf, String> {
+fn resolve_resource(app: &AppHandle, rel: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("current_exe failed: {e}"))?;
 
@@ -462,12 +609,13 @@ fn resolve_resource(_app: &AppHandle, rel: &str) -> Result<PathBuf, String> {
     // bundler was used. WiX (`.msi`) puts resources directly next to the
     // .exe — so `bin/llama/llama-server.exe` ends up at `<install>\bin\
     // llama\llama-server.exe`. NSIS (`.exe`) sometimes uses a `resources\`
-    // subfolder. .AppImage uses `usr/share/<app>/resources/`. Probe in
+    // subfolder. .deb and .AppImage use `usr/lib/<productName>/`. Probe in
     // priority order: actual file existence at each candidate root.
     if let Some(parent) = exe.parent() {
         let candidates = [
             parent.join(rel),                                  // flat (WiX)
             parent.join("resources").join(rel),                // NSIS subfolder
+            parent.join("../lib").join(&app.package_info().name).join(rel), // .deb / AppImage
             parent.join("..").join("Resources").join(rel),     // legacy macOS-ish
         ];
         for candidate in candidates {
@@ -499,7 +647,7 @@ fn resolve_resource(_app: &AppHandle, rel: &str) -> Result<PathBuf, String> {
 /// The launcher binary is shipped as a Tauri bundle resource — `app.path()
 /// .resource_dir()` works in both dev (resolves to the project layout)
 /// and bundled (`<App>/Contents/Resources/`).
-fn spawn_ai_worker(app: &AppHandle, repo: &Path) -> Result<Child, String> {
+fn spawn_ai_worker(app: &AppHandle, repo: &Path, ports: Ports) -> Result<Child, String> {
     let launcher = resolve_resource(app, AI_WORKER_LAUNCHER_BUNDLED)?;
     if !launcher.is_file() {
         return Err(format!(
@@ -512,15 +660,16 @@ fn spawn_ai_worker(app: &AppHandle, repo: &Path) -> Result<Child, String> {
 
     let (uploads_dir, _db_path) = data_paths(app, repo)?;
 
-    let mut cmd = Command::new(&launcher);
+    let mut cmd = quiet_command(&launcher);
     cmd.env("AI_WORKER_HOST", AI_WORKER_HOST);
-    cmd.env("AI_WORKER_PORT", AI_WORKER_PORT.to_string());
+    cmd.env("AI_WORKER_PORT", ports.ai_worker.to_string());
     cmd.env("STATIC_UPLOADS_DIR", &uploads_dir);
-    // The worker calls llama-server at host:11434; from a native process
-    // that's just localhost (no host.docker.internal needed any more).
-    cmd.env("LLM_BASE_URL", format!("http://{LLAMA_HOST}:{LLAMA_PORT}/v1/"));
-    // Pipe logs so first-run pip output is visible alongside Tauri's own.
-    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    cmd.env("LLM_BASE_URL", format!("http://{LLAMA_HOST}:{}/v1/", ports.llama));
+    // Windows Python writes redirected output as cp1252, which can't encode
+    // the arrows and dashes in our log lines.
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
+    attach_logs(app, &mut cmd, "ai_worker");
 
     cmd.spawn().map_err(|e| {
         format!(
@@ -528,10 +677,6 @@ fn spawn_ai_worker(app: &AppHandle, repo: &Path) -> Result<Child, String> {
             launcher.display()
         )
     })
-}
-
-fn wait_for_ai_worker() -> Result<(), String> {
-    wait_for_port_with_timeout(AI_WORKER_HOST, AI_WORKER_PORT, AI_WORKER_POLL_TIMEOUT)
 }
 
 /// Spawn `llama-server` (from `brew install llama.cpp`) with the bundled
@@ -554,15 +699,8 @@ fn wait_for_ai_worker() -> Result<(), String> {
 ///     baked at build time, which resolved to the CI runner's path
 ///     (`/Users/runner/work/fineshyt/...`) at runtime and crashed on every
 ///     non-developer install with `Permission denied`.
-fn spawn_llama_server(app: &AppHandle, repo: &Path) -> Result<Child, String> {
-    let cache_dir = if cfg!(debug_assertions) {
-        repo.join("desktop").join("runtime").join("models")
-    } else {
-        app.path()
-            .app_data_dir()
-            .map_err(|e| format!("couldn't resolve app_data_dir: {e}"))?
-            .join("llama-cache")
-    };
+fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16) -> Result<Child, String> {
+    let cache_dir = llama_cache_dir(app)?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("couldn't create {}: {e}", cache_dir.display()))?;
 
@@ -580,8 +718,9 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path) -> Result<Child, String> {
         msg.to_string()
     })?;
 
-    let port_str = LLAMA_PORT.to_string();
-    let mut cmd = Command::new(&llama_bin);
+    let port_str = port.to_string();
+    let mut cmd = quiet_command(&llama_bin);
+    cmd.current_dir(spawn_cwd(repo, &llama_bin));
     cmd.args([
         "-hf",
         LLAMA_MODEL_HF,
@@ -594,9 +733,7 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path) -> Result<Child, String> {
         "8192",
     ]);
     cmd.env("LLAMA_CACHE", &cache_dir);
-    // Pipe logs to this process so first-run download progress shows up
-    // alongside the other startup traces.
-    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    attach_logs(app, &mut cmd, "llama-server");
 
     cmd.spawn()
         .map_err(|e| format!("couldn't spawn {}: {e}", llama_bin.display()))
@@ -684,7 +821,7 @@ fn find_llama_server(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     let (cmd, arg) = ("/usr/bin/which", "llama-server");
 
-    let out = Command::new(cmd).arg(arg).output().ok()?;
+    let out = quiet_command(Path::new(cmd)).arg(arg).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -696,10 +833,6 @@ fn find_llama_server(app: &AppHandle) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(path))
     }
-}
-
-fn wait_for_llama_server() -> Result<(), String> {
-    wait_for_port(LLAMA_HOST, LLAMA_PORT)
 }
 
 /// Read SECRET_KEY_BASE, generating + persisting one on first run.
@@ -788,7 +921,7 @@ fn generate_secret_key_base() -> String {
 ///     app-data dir (macOS: `~/Library/Application Support/Fineshyt/`).
 ///     The Phoenix app creates the file + parent dir on boot
 ///     (see `Orchestrator.Application.ensure_db_dir/0` +
-///     `ensure_uploads_symlink/0`).
+///     `Orchestrator.Uploads`).
 /// Where the orchestrator's mutable state lives (uploads dir + SQLite db).
 /// Dev builds keep using the in-repo `orchestrator/priv/` so the maintainer's
 /// existing data carries over; release builds move to the OS-specific app-data
@@ -819,6 +952,7 @@ fn release_env(
     app: &AppHandle,
     repo: &Path,
     secret: &str,
+    ports: Ports,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let (uploads_dir, database_path) = data_paths(app, repo)?;
     let uploads_dir = uploads_dir.to_string_lossy().into_owned();
@@ -831,7 +965,12 @@ fn release_env(
         ("PHX_SCHEME", "http".to_string()),
         ("PHX_URL_PORT", PHOENIX_PORT.to_string()),
         ("PORT", PHOENIX_PORT.to_string()),
-        ("AI_WORKER_URL", "http://localhost:8000".to_string()),
+        ("AI_WORKER_URL", format!("http://{AI_WORKER_HOST}:{}", ports.ai_worker)),
+        // Single-user desktop app: keep it off the LAN.
+        ("PHX_BIND_IP", PHOENIX_HOST.to_string()),
+        // No Erlang distribution, so no epmd daemon to outlive us and no
+        // clash with another node named `orchestrator`.
+        ("RELEASE_DISTRIBUTION", "none".to_string()),
         ("STATIC_UPLOADS_DIR", uploads_dir),
     ])
 }
@@ -842,7 +981,8 @@ fn run_migrate(
     env: &[(&'static str, String)],
 ) -> Result<(), String> {
     let migrate_bin = resolve_resource(app, RELEASE_MIGRATE_BUNDLED)?;
-    let mut cmd = Command::new(&migrate_bin);
+    let mut cmd = quiet_command(&migrate_bin);
+    cmd.stdin(Stdio::null());
     cmd.current_dir(spawn_cwd(repo, &migrate_bin));
     for (k, v) in env {
         cmd.env(k, v);
@@ -868,124 +1008,85 @@ fn spawn_orchestrator(
     env: &[(&'static str, String)],
 ) -> Result<Child, String> {
     let server_bin = resolve_resource(app, RELEASE_BIN_BUNDLED)?;
-    let mut cmd = Command::new(&server_bin);
+    let mut cmd = quiet_command(&server_bin);
     cmd.current_dir(spawn_cwd(repo, &server_bin));
     for (k, v) in env {
         cmd.env(k, v);
     }
-    // Pipe stdout/stderr to this process so users running `make
-    // desktop-dev` see Phoenix logs in the same terminal as the Tauri
-    // logs. In packaged builds we'd want a log file instead — phase
-    // C2.5 concern.
-    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    attach_logs(app, &mut cmd, "orchestrator");
 
     cmd.spawn()
         .map_err(|e| format!("couldn't spawn {}: {e}", server_bin.display()))
 }
 
-fn wait_for_phoenix() -> Result<(), String> {
-    wait_for_port(PHOENIX_HOST, PHOENIX_PORT)
-}
-
-/// Briefly verify a freshly-spawned child is still alive. Catches the most
-/// common silent failure mode: the child exits within ~1s because its port
-/// is already in use (a leaked previous run). Without this check the boot
-/// pipeline would poll a port that some *other* (leaked) process is
-/// serving, and either timeout 10 min later or — worse — succeed against
-/// the wrong process. The child's stderr is inherit'd so the real error
-/// message (e.g. "address already in use") appears in the terminal above.
-fn verify_alive(child: &mut Child, name: &str, port: u16) -> Result<(), String> {
-    std::thread::sleep(Duration::from_secs(1));
-    match child.try_wait() {
-        Ok(Some(status)) => Err(format!(
-            "{name} exited immediately ({status}).\n\n\
-             Almost always means port {port} is already in use by a leaked \
-             previous run. See the terminal above for the underlying error.\n\n\
-             Clean up with:\n  \
-             lsof -ti:{port} | xargs kill -9\n\
-             pkill -9 -f 'fineshyt-ai-worker|fineshyt_ai.serve|llama-server'\n\
-             then re-launch."
-        )),
-        Ok(None) => Ok(()),
-        Err(e) => Err(format!("couldn't check {name} status: {e}")),
+/// Err if the service has exited (or was taken by `shutdown`).
+fn check_alive(slot: &Mutex<Option<Child>>, name: &str) -> Result<(), String> {
+    match slot.lock().unwrap().as_mut().map(Child::try_wait) {
+        Some(Ok(None)) => Ok(()),
+        Some(Ok(Some(status))) => Err(format!("{name} exited unexpectedly ({status}).")),
+        Some(Err(e)) => Err(format!("couldn't check {name} status: {e}")),
+        None => Err(format!("{name} was stopped.")),
     }
 }
 
-/// Poll a TCP port until it accepts a connection or POLL_TIMEOUT elapses.
-/// Used by Phoenix + llama-server; the ai_worker uses the longer-timeout
-/// variant below because PyApp's first launch can pip-install for several
-/// minutes. We don't bother with HTTP — a successful TCP connect means
-/// the listener is up, which is good enough for "ready" in all cases.
-fn wait_for_port(host: &str, port: u16) -> Result<(), String> {
-    wait_for_port_with_timeout(host, port, POLL_TIMEOUT)
+fn within(elapsed: Duration, limit: Duration) -> Result<(), String> {
+    if elapsed < limit {
+        Ok(())
+    } else {
+        Err(format!("Gave up after {} minutes.", limit.as_secs() / 60))
+    }
 }
 
-fn wait_for_port_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
-    let addr = format!("{host}:{port}")
-        .parse::<std::net::SocketAddr>()
-        .map_err(|e| format!("couldn't parse {host}:{port}: {e}"))?;
+/// Poll until the service accepts a TCP connection. Fails as soon as the
+/// process exits, or when `tick` (called with the time waited so far) says to
+/// stop. A successful connect is good enough for "ready" in all cases.
+fn wait_until_listening(
+    slot: &Mutex<Option<Child>>,
+    name: &str,
+    port: u16,
+    mut tick: impl FnMut(Duration) -> Result<(), String>,
+) -> Result<(), String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let start = Instant::now();
+    loop {
+        check_alive(slot, name)?;
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return Ok(());
+        }
+        tick(start.elapsed())?;
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
 
-    let deadline = std::time::Instant::now() + timeout;
-    let mut last_error: Option<std::io::Error> = None;
-
-    while std::time::Instant::now() < deadline {
-        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                last_error = Some(e);
-                std::thread::sleep(POLL_INTERVAL);
-            }
+/// Kill every tracked child. Runs on window close and again on app exit;
+/// `take()` makes the second call a no-op.
+fn shutdown(app: &AppHandle) {
+    let slots = [
+        ("orchestrator", app.state::<OrchestratorChild>().inner().0.lock().unwrap().take()),
+        ("llama-server", app.state::<LlamaServerChild>().inner().0.lock().unwrap().take()),
+        ("ai_worker", app.state::<AiWorkerChild>().inner().0.lock().unwrap().take()),
+    ];
+    for (name, child) in slots {
+        if let Some(child) = child {
+            eprintln!("[fineshyt-desktop] shutdown: stopping {name}");
+            kill_tree(child);
         }
     }
-
-    Err(match last_error {
-        Some(e) => format!("last connect error: {e}"),
-        None => "timed out before any connect attempt".to_string(),
-    })
+    let _ = app.emit("services-shutdown", ());
 }
 
-/// Shutdown: stop both child processes (orchestrator + llama-server),
-/// Kill every tracked child process. Since C4 there's no Docker to tear
-/// down — every service is a native child of this shell. SIGKILL is OK
-/// for all three: the Erlang release closes ports cleanly under it, and
-/// the PyApp launcher tree + llama-server are stateless re: this process.
-fn shutdown(app: &AppHandle) {
-    eprintln!("[fineshyt-desktop] shutdown: stopping orchestrator child");
-    if let Some(mut child) = app
-        .state::<OrchestratorChild>()
-        .0
-        .lock()
-        .unwrap()
-        .take()
+/// On Unix the release script and PyApp both `exec`, so the child *is* the
+/// service. On Windows they stay around as parents (cmd.exe → erl.exe,
+/// launcher → python.exe) and killing only the parent orphans the service.
+fn kill_tree(mut child: Child) {
+    #[cfg(target_os = "windows")]
     {
-        // Try SIGTERM first via Child::kill (which on Unix sends SIGKILL —
-        // for graceful shutdown we'd want a libc::kill(pid, SIGTERM) call,
-        // but Erlang's bin/server traps SIGKILL well enough that ports get
-        // closed cleanly. C2.5: replace with a proper SIGTERM + wait +
-        // SIGKILL fallback.
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = quiet_command(&system32().join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .output();
     }
-
-    eprintln!("[fineshyt-desktop] shutdown: stopping llama-server child");
-    if let Some(mut child) = app
-        .state::<LlamaServerChild>()
-        .0
-        .lock()
-        .unwrap()
-        .take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    eprintln!("[fineshyt-desktop] shutdown: stopping ai_worker child");
-    if let Some(mut child) = app.state::<AiWorkerChild>().0.lock().unwrap().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    let _ = app.emit("services-shutdown", ());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Emit a phase-change event so the splash can show what we're doing and
@@ -1015,49 +1116,125 @@ fn emit_phase(app: &AppHandle, label: &str, detail: &str) {
 /// neither dir exists yet, the user is about to wait a *long* time — and
 /// the splash needs to tell them so they don't think it's hung.
 fn is_first_launch_ai_worker() -> bool {
-    let home = match std::env::var_os("HOME") {
-        Some(h) => PathBuf::from(h),
-        None => return true,
-    };
-    let pyapp_data = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/pyapp")
+    let (base, rel) = if cfg!(target_os = "windows") {
+        ("LOCALAPPDATA", "pyapp")
+    } else if cfg!(target_os = "macos") {
+        ("HOME", "Library/Application Support/pyapp")
     } else {
-        home.join(".local/share/pyapp")
+        ("HOME", ".local/share/pyapp")
     };
+    let Some(base) = std::env::var_os(base) else {
+        return true;
+    };
+    let pyapp_data = PathBuf::from(base).join(rel);
     match std::fs::read_dir(&pyapp_data) {
         Ok(mut iter) => iter.next().is_none(),
         Err(_) => true,
     }
 }
 
-fn is_first_launch_llama(app: &AppHandle) -> bool {
-    let cache_dir = if cfg!(debug_assertions) {
-        match repo_root() {
-            Ok(r) => r.join("desktop").join("runtime").join("models"),
-            Err(_) => return true,
-        }
-    } else {
-        match app.path().app_data_dir() {
-            Ok(p) => p.join("llama-cache"),
-            Err(_) => return true,
-        }
-    };
-    !has_gguf_files(&cache_dir)
+/// Where llama-server keeps its GGUFs: the repo in dev, app data otherwise.
+fn llama_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) {
+        return Ok(repo_root()?.join("desktop").join("runtime").join("models"));
+    }
+    app.path()
+        .app_data_dir()
+        .map(|p| p.join("llama-cache"))
+        .map_err(|e| format!("couldn't resolve app_data_dir: {e}"))
 }
 
-fn has_gguf_files(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+/// The model is two GGUFs, the weights and the mmproj; fewer means an
+/// earlier download was interrupted.
+fn is_first_launch_llama(app: &AppHandle) -> bool {
+    let Ok(entries) = llama_cache_dir(app).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string()))
+    else {
+        return true;
     };
     entries
         .filter_map(Result::ok)
-        .any(|e| e.path().extension().is_some_and(|x| x == "gguf"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "gguf"))
+        .count()
+        < 2
 }
 
-fn emit_failure(app: &AppHandle, message: String) {
+fn download_note(app: &AppHandle) -> String {
+    let bytes = llama_cache_dir(app).map(|d| dir_size(&d)).unwrap_or(0);
+    format!(" Vision model: {:.1} of about 6 GB downloaded.", bytes as f64 / 1e9)
+}
+
+/// Uses `fs::metadata` per file because on Windows the sizes that come with a
+/// directory listing are stale for files still being written.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| std::fs::metadata(e.path()).ok().map(|m| (e.path(), m)))
+        .map(|(path, m)| if m.is_dir() { dir_size(&path) } else { m.len() })
+        .sum()
+}
+
+fn emit_failure(app: &AppHandle, mut message: String) {
+    if let Some(dir) = log_path(app, "x").as_deref().and_then(Path::parent) {
+        message.push_str(&format!("\n\nLogs: {}", dir.display()));
+    }
     eprintln!("[fineshyt-desktop] startup failed:\n{message}");
     if let Some(state) = app.try_state::<StartupStateLock>() {
         state.0.lock().unwrap().failure = Some(message.clone());
     }
     let _ = app.emit("services-failed", message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_port_avoids_a_busy_port() {
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        assert!(!port_is_free(port));
+        let picked = pick_port(port).unwrap();
+        assert_ne!(picked, port);
+        assert!(port_is_free(picked));
+    }
+
+    #[test]
+    fn waiting_succeeds_on_listen_and_stops_on_tick_error_or_missing_child() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::env::current_exe().unwrap();
+        // Any process that outlives the assertions will do.
+        #[cfg(unix)]
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        #[cfg(windows)]
+        let child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
+        let slot = Mutex::new(Some(child));
+        assert!(wait_until_listening(&slot, "svc", port, |_| Ok(())).is_ok());
+
+        drop(listener);
+        let err = wait_until_listening(&slot, "svc", port, |_| Err("stalled".into()));
+        assert_eq!(err.unwrap_err(), "stalled");
+
+        kill_tree(slot.lock().unwrap().take().unwrap());
+        assert!(check_alive(&slot, "svc").is_err());
+
+        let exits = Command::new(me).arg("--list").stdout(Stdio::null()).spawn().unwrap();
+        let slot = Mutex::new(Some(exits));
+        let err = wait_until_listening(&slot, "svc", port, |t| within(t, Duration::from_secs(20)));
+        assert!(err.unwrap_err().contains("exited unexpectedly"));
+    }
+
+    #[test]
+    fn dir_size_recurses_and_tolerates_missing_dirs() {
+        let dir = std::env::temp_dir().join(format!("fineshyt-size-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), [0; 10]).unwrap();
+        std::fs::write(dir.join("sub/b"), [0; 5]).unwrap();
+        assert_eq!(dir_size(&dir), 15);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(dir_size(&dir), 0);
+    }
 }
