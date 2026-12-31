@@ -103,7 +103,11 @@ defmodule Orchestrator.Photos do
         `manual_match` override.
       * `:sort` — one of `:newest`, `:preference_desc`, `:preference_asc`,
         `:rating_desc` (default `:newest`)
-      * `:search` — substring matched against `subject` and `artistic_mood`
+      * `:search` — every word must start a word in the description, mood,
+        tags, kind or project, or in the file name
+      * `:kind` — restrict to one `content_type`
+      * `:stars` — `"5"`, `"4"`, `"3"` (that many or more), `"low"` (1–2),
+        `"rated"` or `"unrated"`
       * `:project` — restrict to photos with this project name
 
   ## Returns
@@ -118,13 +122,10 @@ defmodule Orchestrator.Photos do
     page = Keyword.get(opts, :page, 1)
     filter = Keyword.get(opts, :filter, :all)
     sort = Keyword.get(opts, :sort, :newest)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> apply_sort(sort)
     |> paginate(page)
     |> Repo.all()
@@ -150,13 +151,10 @@ defmodule Orchestrator.Photos do
   """
   def count_photos(opts \\ []) do
     filter = Keyword.get(opts, :filter, :all)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> Repo.aggregate(:count)
   end
 
@@ -169,17 +167,14 @@ defmodule Orchestrator.Photos do
   render. The gallery sorts these, slices the page, then loads the 60 full
   rows via `list_by_ids_ordered/1`.
 
-  Accepts the same `:filter`, `:search`, `:project` opts as `list_photos/1`.
+  Accepts the same filtering opts as `list_photos/1`.
   """
   def list_for_vibe_ranking(opts \\ []) do
     filter = Keyword.get(opts, :filter, :all)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> select([p], {p.id, p.suggested_tags, p.preference_score})
     |> Repo.all()
   end
@@ -253,6 +248,23 @@ defmodule Orchestrator.Photos do
 
   defp apply_filter(q, _), do: q
 
+  defp narrow(q, opts) do
+    q
+    |> apply_project_filter(opts[:project])
+    |> apply_kind(opts[:kind])
+    |> apply_stars(opts[:stars])
+    |> apply_search(opts[:search] || "")
+  end
+
+  defp apply_kind(q, nil), do: q
+  defp apply_kind(q, kind), do: where(q, [p], p.content_type == ^kind)
+
+  defp apply_stars(q, nil), do: q
+  defp apply_stars(q, "rated"), do: apply_filter(q, :rated)
+  defp apply_stars(q, "unrated"), do: apply_filter(q, :unrated)
+  defp apply_stars(q, "low"), do: where(q, [p], p.user_rating in [1, 2])
+  defp apply_stars(q, n), do: where(q, [p], p.user_rating >= ^String.to_integer(n))
+
   defp apply_project_filter(q, nil), do: q
   defp apply_project_filter(q, ""), do: q
   defp apply_project_filter(q, p), do: where(q, [photo], photo.project == ^p)
@@ -283,11 +295,51 @@ defmodule Orchestrator.Photos do
     )
   end
 
-  defp apply_search(q, ""), do: q
-
+  # Every word has to match, in any order and any field. Matching from the
+  # start of a word keeps "cat" from finding "location".
   defp apply_search(q, search) do
-    term = "%#{search}%"
-    where(q, [p], ilike(p.subject, ^term) or ilike(p.artistic_mood, ^term))
+    search
+    |> String.downcase()
+    |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
+    |> Enum.reduce(q, fn word, q ->
+      starts_word = "% #{singular(word)}%"
+
+      # "7523" should find DSC7523, where the number doesn't start a word.
+      in_name = if word =~ ~r/\d/, do: "%#{word}%", else: starts_word
+
+      where(
+        q,
+        [p],
+        fragment(
+          """
+          replace(replace(replace(replace(
+            ' ' || coalesce(?, '') || ' ' || coalesce(?, '') || ' ' || coalesce(?, '') ||
+            ' ' || coalesce(?, '') || ' ' || coalesce(?, ''),
+            '"', ' '), '-', ' '), '_', ' '), '(', ' ') LIKE ?
+          """,
+          p.subject,
+          p.artistic_mood,
+          p.suggested_tags,
+          p.content_type,
+          p.project,
+          ^starts_word
+        ) or
+          fragment(
+            "replace(replace(replace(coalesce(?, ''), '/', ' '), '-', ' '), '_', ' ') LIKE ?",
+            p.url,
+            ^in_name
+          )
+      )
+    end)
+  end
+
+  # Enough English to let "flowers" find "flower"; the reverse already works.
+  defp singular(word) do
+    cond do
+      String.length(word) < 4 or String.ends_with?(word, "ss") -> word
+      String.ends_with?(word, "ies") -> String.replace_suffix(word, "ies", "")
+      true -> String.replace_suffix(word, "s", "")
+    end
   end
 
   defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at)

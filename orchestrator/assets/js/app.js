@@ -30,6 +30,8 @@ const liveSocket = new LiveSocket("/live", Socket, {
   longPollFallbackMs: 2500,
   params: {_csrf_token: csrfToken},
   hooks: {...colocatedHooks},
+  // So single-key shortcuts can ignore Cmd+1, Ctrl+P and the like.
+  metadata: {keydown: e => ({mod: e.metaKey || e.ctrlKey || e.altKey})},
 })
 
 // Show progress bar on live navigation and form submits

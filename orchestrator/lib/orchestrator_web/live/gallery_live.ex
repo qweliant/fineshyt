@@ -163,6 +163,26 @@ defmodule OrchestratorWeb.GalleryLive do
   # while still catching the top of 4★.
   @match_threshold 70
 
+  @kinds [
+    {"Portrait", "portrait"},
+    {"Family", "family"},
+    {"Street", "street"},
+    {"Landscape", "landscape"},
+    {"Architecture", "architecture"},
+    {"Still life", "still_life"},
+    {"Abstract", "abstract"},
+    {"Other", "other"}
+  ]
+
+  @star_filters [
+    {"★ 5", "5"},
+    {"★ 4 and up", "4"},
+    {"★ 3 and up", "3"},
+    {"★ 1–2", "low"},
+    {"Any stars", "rated"},
+    {"Not rated yet", "unrated"}
+  ]
+
   @doc """
   LiveView mount. Subscribes to `"photo_updates"` and primes every assign
   with empty/default values, then loads the first page.
@@ -177,7 +197,7 @@ defmodule OrchestratorWeb.GalleryLive do
     * `{:ok, socket}` with a fully populated assigns map.
   """
   @impl Phoenix.LiveView
-  def mount(_params, _session, socket) do
+  def mount(params, _session, socket) do
     if connected?(socket), do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
 
     socket =
@@ -186,7 +206,11 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:sort, :vibe_desc)
       |> assign(:search, "")
       |> assign(:page, 1)
-      |> assign(:project_filter, nil)
+      |> assign(:project_filter, params["project"])
+      |> assign(:kind, nil)
+      |> assign(:stars, nil)
+      |> assign(:viewing, nil)
+      |> assign(:zoomed, false)
       |> assign(:projects, Photos.list_projects())
       |> assign(:tag_profile, Photos.tag_affinity_profile())
       |> assign(:selected, MapSet.new())
@@ -213,7 +237,9 @@ defmodule OrchestratorWeb.GalleryLive do
       sort: socket.assigns.sort,
       search: socket.assigns.search,
       page: socket.assigns.page,
-      project: socket.assigns.project_filter
+      project: socket.assigns.project_filter,
+      kind: socket.assigns.kind,
+      stars: socket.assigns.stars
     ]
   end
 
@@ -258,7 +284,38 @@ defmodule OrchestratorWeb.GalleryLive do
   # they are, and let the user ask for new ones.
   defp refresh_in_place(socket) do
     ids = Enum.map(socket.assigns.photos, & &1.id)
-    assign(socket, :photos, Photos.list_by_ids_ordered(ids))
+    photos = Photos.list_by_ids_ordered(ids)
+    viewing = socket.assigns.viewing
+
+    socket
+    |> assign(:photos, photos)
+    |> assign(:viewing, viewing && Enum.find(photos, viewing, &(&1.id == viewing.id)))
+  end
+
+  defp view_photo(socket, photo), do: assign(socket, viewing: photo, zoomed: false)
+
+  defp neighbour(%{assigns: %{photos: photos, viewing: viewing}}, step) do
+    index = Enum.find_index(photos, &(&1.id == viewing.id))
+    if index && index + step >= 0, do: Enum.at(photos, index + step)
+  end
+
+  # The viewer never re-sorts the grid, so "next" stays the photo it was.
+  defp rate_in_viewer(socket, photo, stars) do
+    Photos.rate_photo(photo.id, stars)
+    trigger_preference_retrain()
+    socket |> assign(:tag_profile, Photos.tag_affinity_profile()) |> refresh_in_place()
+  end
+
+  defp reject_in_viewer(socket, photo) do
+    next = neighbour(socket, 1) || neighbour(socket, -1)
+    Photos.reject_photo(photo.id)
+
+    socket
+    |> assign(:tag_profile, Photos.tag_affinity_profile())
+    |> update(:photos, fn photos -> Enum.reject(photos, &(&1.id == photo.id)) end)
+    |> update(:total, &(&1 - 1))
+    |> update(:selected, &MapSet.delete(&1, photo.id))
+    |> view_photo(next)
   end
 
   defp reload(socket, overrides) do
@@ -286,10 +343,19 @@ defmodule OrchestratorWeb.GalleryLive do
     * `"set_filter"` — `%{"filter" => name}`. Filter tab click. Resets
       `:selected` and reloads from page 1.
     * `"set_sort"` — `%{"sort" => name}`. Sort dropdown.
-    * `"search"` — `%{"q" => string}`. Search box submit.
+    * `"search"` — `%{"q" => string}`. Search box, as the user types.
+    * `"narrow"` — `%{"kind" => kind, "stars" => stars}`. The two dropdowns.
+    * `"clear_filters"` — reset search, dropdowns and project, keep the tab.
     * `"set_project_filter"` — `%{"project" => name}`. Project chip in
       the header (empty string clears).
     * `"page"` — `%{"n" => n}`. Pagination button.
+
+  ## Full-size viewer
+
+    * `"open_photo"` — `%{"id" => id}`. Click on a thumbnail.
+    * `"viewer_key"` — `%{"key" => key}`. Keyboard, and the viewer's buttons:
+      arrows move, `1`–`5` rate, `p` pick (★5), `x` reject, `Escape` close.
+    * `"toggle_zoom"` — switch between fit-to-window and full size.
 
   ## Per-photo actions
 
@@ -381,12 +447,61 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   @impl Phoenix.LiveView
+  def handle_event("narrow", params, socket) do
+    kind = if params["kind"] in Enum.map(@kinds, &elem(&1, 1)), do: params["kind"]
+    stars = if params["stars"] in Enum.map(@star_filters, &elem(&1, 1)), do: params["stars"]
+    {:noreply, reload(socket, kind: kind, stars: stars)}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_event("clear_filters", _params, socket) do
+    {:noreply, reload(socket, search: "", kind: nil, stars: nil, project_filter: nil)}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_event("open_photo", %{"id" => id}, socket) do
+    id = String.to_integer(id)
+    photo = Enum.find(socket.assigns.photos, &(&1.id == id))
+    {:noreply, view_photo(socket, photo)}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_event("toggle_zoom", _params, socket) do
+    {:noreply, update(socket, :zoomed, &(!&1))}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_event("viewer_key", %{"mod" => true}, socket), do: {:noreply, socket}
+
+  def handle_event("viewer_key", _params, %{assigns: %{viewing: nil}} = socket),
+    do: {:noreply, socket}
+
+  def handle_event("viewer_key", %{"key" => key}, socket) do
+    photo = socket.assigns.viewing
+
+    socket =
+      case key do
+        "Escape" -> view_photo(socket, nil)
+        "ArrowLeft" -> view_photo(socket, neighbour(socket, -1) || photo)
+        "ArrowRight" -> view_photo(socket, neighbour(socket, 1) || photo)
+        "p" -> rate_in_viewer(socket, photo, 5)
+        k when k in ~w(1 2 3 4 5) -> rate_in_viewer(socket, photo, String.to_integer(k))
+        "x" when photo.curation_status != "rejected" -> reject_in_viewer(socket, photo)
+        _ -> socket
+      end
+
+    {:noreply, socket}
+  end
+
+  @impl Phoenix.LiveView
   def handle_event("set_project_filter", %{"project" => p}, socket) do
     project = if p == "", do: nil, else: p
     {:noreply, reload(socket, project_filter: project)}
   end
 
   @impl Phoenix.LiveView
+  def handle_event("photo_keydown", %{"mod" => true}, socket), do: {:noreply, socket}
+
   def handle_event("photo_keydown", %{"id" => id, "key" => key}, socket) do
     photo_id = String.to_integer(id)
 
@@ -450,7 +565,7 @@ defmodule OrchestratorWeb.GalleryLive do
   @impl Phoenix.LiveView
   def handle_event("set_project", %{"_id" => id, "project" => project}, socket) do
     Photos.set_project(String.to_integer(id), String.trim(project))
-    {:noreply, load_photos(socket)}
+    {:noreply, socket |> assign(:projects, Photos.list_projects()) |> load_photos()}
   end
 
   @impl Phoenix.LiveView
@@ -1277,10 +1392,125 @@ defmodule OrchestratorWeb.GalleryLive do
   defp word_for(:copy), do: "Copies"
   defp word_for(_), do: "Burst"
 
+  defp kinds, do: @kinds
+  defp star_filters, do: @star_filters
+
+  defp narrow_select do
+    "cursor-pointer rounded-full border border-line bg-white py-2.5 pr-9 pl-5 font-sans text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+  end
+
   defp pad(n) when n < 10, do: "0#{n}"
   defp pad(n), do: "#{n}"
 
   # ── render ────────────────────────────────────────────────────────────────
+
+  attr :photo, :map, required: true
+  attr :zoomed, :boolean, required: true
+  attr :index, :integer, required: true
+  attr :count, :integer, required: true
+
+  # Neutral gray on purpose: color next to a photo changes how it looks.
+  defp photo_viewer(assigns) do
+    ~H"""
+    <div
+      id="photo-viewer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Full photo"
+      phx-window-keydown="viewer_key"
+      phx-remove={JS.focus(to: "#photo-#{@photo.id}")}
+      class="fixed inset-0 z-50 bg-neutral-900 font-sans text-sm text-neutral-200"
+    >
+      <style>
+        body { overflow: hidden }
+      </style>
+      <.focus_wrap id="photo-viewer-focus" class="flex h-full flex-col">
+        <div class="flex items-center gap-4 px-5 py-3">
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-white">{@photo.subject || "No description yet"}</p>
+            <p class="truncate text-xs text-neutral-400">{Path.basename(@photo.file_path || "")}</p>
+          </div>
+          <span class="shrink-0 text-xs tabular-nums text-neutral-400">
+            {@index + 1} of {@count} on this page
+          </span>
+          <button phx-click="toggle_zoom" class={viewer_button()}>
+            {if @zoomed, do: "Fit to window", else: "Full size"}
+          </button>
+          <button phx-click="viewer_key" phx-value-key="Escape" class={viewer_button()}>
+            Close
+          </button>
+        </div>
+
+        <div
+          id={"photo-viewer-stage-#{@photo.id}"}
+          phx-click="viewer_key"
+          phx-value-key="Escape"
+          class={["flex min-h-0 flex-1", @zoomed && "overflow-auto", !@zoomed && "px-5"]}
+        >
+          <img
+            src={@photo.url}
+            alt={@photo.subject || "Photo"}
+            phx-click="toggle_zoom"
+            class={[
+              "m-auto",
+              @zoomed && "max-w-none cursor-zoom-out",
+              !@zoomed && "max-h-full max-w-full cursor-zoom-in object-contain"
+            ]}
+          />
+        </div>
+
+        <div class="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 px-5 py-3">
+          <button
+            phx-click="viewer_key"
+            phx-value-key="ArrowLeft"
+            disabled={@index == 0}
+            class={viewer_button()}
+          >
+            ← Previous
+          </button>
+          <div class="flex gap-1">
+            <button
+              :for={star <- 1..5}
+              phx-click="viewer_key"
+              phx-value-key={star}
+              aria-label={"Rate #{star}"}
+              class={[
+                "px-1 text-2xl leading-none transition-colors hover:text-purin",
+                (@photo.user_rating || 0) >= star && "text-purin",
+                (@photo.user_rating || 0) < star && "text-neutral-500"
+              ]}
+            >
+              ★
+            </button>
+          </div>
+          <button
+            :if={@photo.curation_status != "rejected"}
+            phx-click="viewer_key"
+            phx-value-key="x"
+            class={viewer_button()}
+          >
+            Reject
+          </button>
+          <button
+            phx-click="viewer_key"
+            phx-value-key="ArrowRight"
+            disabled={@index + 1 >= @count}
+            class={viewer_button()}
+          >
+            Next →
+          </button>
+          <span class="text-xs text-neutral-400">
+            Keys: ← → to move, 1–5 to rate, x to reject, Esc to close
+          </span>
+        </div>
+      </.focus_wrap>
+    </div>
+    """
+  end
+
+  defp viewer_button do
+    "shrink-0 rounded-full bg-white/10 px-4 py-2 transition-colors hover:bg-white/20 disabled:opacity-30 disabled:hover:bg-white/10"
+  end
 
   @doc """
   Render the gallery grid.
@@ -1315,11 +1545,13 @@ defmodule OrchestratorWeb.GalleryLive do
         </div>
 
         <%!-- Search + Sort bar (hidden on Bursts/Copies — those tabs replace the whole view) --%>
-        <div :if={@filter not in [:bursts, :copies]} class="flex flex-col sm:flex-row gap-4 mb-8">
-          <form phx-change="search" class="flex-1 relative">
+        <div :if={@filter not in [:bursts, :copies]} class="mb-5 flex flex-wrap items-center gap-3">
+          <form phx-change="search" phx-submit="search" class="relative min-w-64 flex-1">
             <input
               type="text"
-              placeholder="Search subjects and moods"
+              aria-label="Search photos"
+              autocomplete="off"
+              placeholder="Search descriptions, moods, tags, projects or file names"
               value={@search}
               phx-debounce="300"
               name="q"
@@ -1330,17 +1562,33 @@ defmodule OrchestratorWeb.GalleryLive do
                 type="button"
                 phx-click="search"
                 phx-value-q=""
+                aria-label="Clear search"
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 font-sans text-sm"
               >
                 ×
               </button>
             <% end %>
           </form>
-          <form phx-change="set_sort">
+          <form phx-change="narrow" class="flex flex-wrap gap-3">
             <select
-              name="sort"
-              class="cursor-pointer rounded-full border border-line bg-white px-5 py-2.5 font-sans text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+              name="kind"
+              aria-label="Kind of photo"
+              class={[narrow_select(), @kind && "bg-kitty-soft"]}
             >
+              <option value="">Any kind</option>
+              {Phoenix.HTML.Form.options_for_select(kinds(), @kind)}
+            </select>
+            <select
+              name="stars"
+              aria-label="Stars"
+              class={[narrow_select(), @stars && "bg-kitty-soft"]}
+            >
+              <option value="">Rated or not</option>
+              {Phoenix.HTML.Form.options_for_select(star_filters(), @stars)}
+            </select>
+          </form>
+          <form phx-change="set_sort">
+            <select name="sort" aria-label="Sort by" class={narrow_select()}>
               <option value="vibe_desc" selected={@sort == :vibe_desc}>Vibe ↓</option>
               <option value="newest" selected={@sort == :newest}>Newest</option>
               <option value="preference_desc" selected={@sort == :preference_desc}>
@@ -1350,6 +1598,13 @@ defmodule OrchestratorWeb.GalleryLive do
               <option value="rating_desc" selected={@sort == :rating_desc}>Rating ↓</option>
             </select>
           </form>
+          <button
+            :if={@search != "" or @kind != nil or @stars != nil or @project_filter not in [nil, ""]}
+            phx-click="clear_filters"
+            class="rounded-full px-4 py-2.5 font-sans text-sm font-semibold text-ink transition-colors hover:bg-kitty-soft"
+          >
+            Clear filters
+          </button>
         </div>
 
         <%!-- Filter Tabs --%>
@@ -1358,7 +1613,6 @@ defmodule OrchestratorWeb.GalleryLive do
           {"All", :all},
           {"For projects", :for_projects},
           {"Match", :match}, {"No match", :no_match},
-          {"Rated", :rated}, {"Unrated", :unrated},
           {"Bursts", :bursts},
           {"Copies", :copies},
           {"Rejected", :rejected}, {"No description", :failed}
@@ -1724,6 +1978,8 @@ defmodule OrchestratorWeb.GalleryLive do
                 phx-change="bulk_project_input"
                 phx-debounce="200"
                 placeholder="New project name"
+                list="project-names"
+                autocomplete="off"
                 class="flex-1 bg-transparent min-w-0 rounded-full border border-line focus:border-kitty px-4 py-1.5 font-sans text-sm text-ink placeholder-ink-soft/70 focus:outline-none"
               />
               <button
@@ -1759,15 +2015,7 @@ defmodule OrchestratorWeb.GalleryLive do
         <%= if @filter not in [:bursts, :copies] do %>
           <%!-- Keyboard hint --%>
           <p class="mb-4 font-sans text-xs text-ink-soft">
-            Click a photo, then press
-            <span :for={
-              {key, action} <- [{"1–5", "rate"}, {"p", "pick"}, {"x", "reject"}, {"m", "select"}]
-            }>
-              <kbd class="ml-1.5 rounded-md bg-kitty-soft px-1.5 py-0.5 font-sans font-semibold text-ink">
-                {key}
-              </kbd>
-              {action}
-            </span>
+            Click a photo to see it in full.
           </p>
 
           <button
@@ -1804,6 +2052,7 @@ defmodule OrchestratorWeb.GalleryLive do
                     selected? && "ring-3 ring-kitty ring-offset-2",
                     !selected? && "focus:ring-kitty"
                   ]}
+                  id={"photo-#{photo.id}"}
                   tabindex="0"
                   phx-keydown="photo_keydown"
                   phx-value-id={photo.id}
@@ -1874,7 +2123,15 @@ defmodule OrchestratorWeb.GalleryLive do
                   <%!-- Hover overlay — failed variant --%>
                   <%= cond do %>
                     <% photo.curation_status == "failed" and @filter == :failed -> %>
-                      <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                      <div class="absolute inset-0 bg-[#111111]/85 isolate opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                        <button
+                          :if={photo.url}
+                          phx-click="open_photo"
+                          phx-value-id={photo.id}
+                          aria-label="See the full photo"
+                          class="absolute inset-0 -z-10 cursor-zoom-in"
+                        >
+                        </button>
                         <p class="font-sans text-xs text-kitty text-center">
                           Couldn't describe this photo
                         </p>
@@ -1900,7 +2157,15 @@ defmodule OrchestratorWeb.GalleryLive do
                         </button>
                       </div>
                     <% photo.curation_status == "rejected" -> %>
-                      <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                      <div class="absolute inset-0 bg-[#111111]/85 isolate opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                        <button
+                          :if={photo.url}
+                          phx-click="open_photo"
+                          phx-value-id={photo.id}
+                          aria-label="See the full photo"
+                          class="absolute inset-0 -z-10 cursor-zoom-in"
+                        >
+                        </button>
                         <p class="font-sans text-xs text-kitty text-center">
                           Rejected
                         </p>
@@ -1925,7 +2190,15 @@ defmodule OrchestratorWeb.GalleryLive do
                       </div>
                     <% true -> %>
                       <%!-- Hover overlay — normal variant --%>
-                      <div class="absolute inset-0 bg-[#111111]/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
+                      <div class="absolute inset-0 bg-[#111111]/80 isolate opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
+                        <button
+                          :if={photo.url}
+                          phx-click="open_photo"
+                          phx-value-id={photo.id}
+                          aria-label="See the full photo"
+                          class="absolute inset-0 -z-10 cursor-zoom-in"
+                        >
+                        </button>
                         <button
                           phx-click="delete_photo"
                           phx-value-id={photo.id}
@@ -1935,7 +2208,7 @@ defmodule OrchestratorWeb.GalleryLive do
                           delete
                         </button>
 
-                        <p class="text-[#fcfbf9] font-serif text-sm leading-snug mb-1">
+                        <p class="pointer-events-none [&_button]:pointer-events-auto text-[#fcfbf9] font-serif text-sm leading-snug mb-1">
                           <%= case photo.curation_status do %>
                             <% "pending" -> %>
                               <span class="italic text-kitty">describing…</span>
@@ -1955,7 +2228,7 @@ defmodule OrchestratorWeb.GalleryLive do
                         </p>
 
                         <%!-- Score breakdown --%>
-                        <div class="flex items-center gap-1.5 mt-1 mb-1 flex-wrap">
+                        <div class="pointer-events-none flex items-center gap-1.5 mt-1 mb-1 flex-wrap">
                           <%= if vibe do %>
                             <span class="font-sans text-xs text-gray-300 rounded-full bg-white/10 px-2 py-0.5">
                               vibe {vibe}
@@ -2042,6 +2315,8 @@ defmodule OrchestratorWeb.GalleryLive do
                             name="project"
                             value={photo.project || ""}
                             placeholder="project..."
+                            list="project-names"
+                            autocomplete="off"
                             class="flex-1 bg-transparent border-b border-gray-600 text-gray-300 font-sans text-xs px-1 py-0.5 focus:outline-none focus:border-gray-300 placeholder-gray-400"
                           />
                           <button
@@ -2086,6 +2361,19 @@ defmodule OrchestratorWeb.GalleryLive do
           <% end %>
         <% end %>
         <%!-- /if @filter not in [:bursts, :copies] --%>
+
+        <%!-- Suggestions for every project field on the page --%>
+        <datalist id="project-names">
+          <option :for={project <- @projects} value={project}></option>
+        </datalist>
+
+        <.photo_viewer
+          :if={@viewing}
+          photo={@viewing}
+          zoomed={@zoomed}
+          index={Enum.find_index(@photos, &(&1.id == @viewing.id)) || 0}
+          count={length(@photos)}
+        />
 
         <%!-- Inspector overlay (Direction C) — focus layer for a single group.
 
