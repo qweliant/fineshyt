@@ -190,7 +190,7 @@
   <a class="brand" href="index.html">fineshyt</a>
   <nav>
     <a href="index.html">Home</a>
-    <a href="install-windows.html">Install</a>
+    <a href="download.html">Download</a>
     <a href="https://github.com/qweliant/fineshyt">GitHub</a>
   </nav>
 </header>
@@ -220,10 +220,9 @@
 </p>
 
 <div class="note">
-  <b>You should be at <a href="http://localhost:4000">http://localhost:4000</a></b>
-  before continuing — that's the fineshyt UI. If it isn't loading, jump
-  back to the <a href="install-windows.html">install guide</a> and make
-  sure all three containers are running.
+  <b>Don't have it yet?</b> <a href="download.html">Download fineshyt</a>,
+  open it, and let the first download finish. Running it with Docker instead?
+  Open <a href="http://localhost:4000">http://localhost:4000</a> in your browser.
 </div>
 
 <hr/>
@@ -236,64 +235,43 @@
   photo in a database.
 </p>
 
-<h3>1a. Type the folder path</h3>
+<h3>1a. Pick a folder</h3>
 <p>
-  On the home page you'll see a big <b>Directory</b> field. Type the
-  path to a folder of photos you want to cull. If you set up a single
-  drive, the path looks like <code>/photos/your-subfolder</code>; if
-  you set up multiple drives, type the real drive path like
-  <code>/Volumes/PhotoDrive/Wedding-2024</code>.
-</p>
-<p>
-  Several quick-pick buttons appear underneath — click one and the
-  field fills in for you. Click "Browse" if you'd rather pick the
-  folder visually (works on macOS, Windows, and Linux with zenity).
+  On the <b>Import</b> page, click <b>Browse</b> and choose a folder of
+  photos, or paste its path into the <b>Folder</b> field. Folders inside it
+  are included. You can type a <b>Project</b> name too, if they belong together.
 </p>
 
-<h3>1b. Pick a sample size</h3>
+<h3>1b. Choose how many photos</h3>
 <p>
-  Below that, the <b>Sample Size</b> field controls how many photos
-  fineshyt processes from that folder. Random sample. Default is 50.
-  Fewer = faster (good for trying things out), more = takes longer
-  but covers your archive.
+  <b>How many photos</b> sets the size of this import. fineshyt picks them at
+  random from the ones you don't have yet, so you can import the same folder
+  again and only get new photos.
 </p>
 <div class="tip">
-  <b>First time? Start with 50.</b> See the workflow end-to-end before
-  you commit to a 14,000-photo overnight ingest. You can re-run the
-  ingest with a larger sample later — fineshyt skips photos it has
-  already processed.
+  <b>First time? Start with five or so.</b> See how fast your computer is
+  before you leave it running on a few thousand.
 </div>
+
+<h3>1c. Start the import</h3>
+<p>
+  Photos appear in the gallery as soon as they're ready, and you can rate
+  them right away. Descriptions and tags fill in after, which is the slow
+  part: the import page shows how far along it is, and <b>Describing on</b>
+  tells you whether it's using your graphics card or your processor.
+</p>
+<p>
+  You don't need to sit and watch, but keep the app open. To end early, click
+  <b>Stop import</b>.
+</p>
 
 <div class="tip">
-  <b>Already rated photos in another editor?</b> If you've used
-  Lightroom, darktable, Capture One, or any tool that writes
-  <a href="https://en.wikipedia.org/wiki/Extensible_Metadata_Platform">XMP
-  sidecars</a> next to your photos, fineshyt picks up your existing
-  star ratings automatically on import. Years of culling history seed
-  the preference model on day one. Your originals are never modified —
-  fineshyt only reads the <code>.xmp</code> companion files.
+  <b>Already rated photos in another editor?</b> If Lightroom, darktable or
+  Capture One saved <a href="https://en.wikipedia.org/wiki/Extensible_Metadata_Platform">XMP
+  files</a> next to your photos, fineshyt can bring in those star ratings.
+  This needs <a href="https://exiftool.org/">ExifTool</a> installed on your
+  computer.
 </div>
-
-<h3>1c. Hit Ingest</h3>
-<p>
-  Click <b>Ingest →</b>. The activity log appears below the form. Each
-  photo flows through three stages — convert (resize the original to
-  a JPEG fineshyt can show you), curate (the AI looks at it and writes
-  a few sentences about what it sees), and embed (a numerical
-  fingerprint used by the recommendation model later). Each photo
-  takes 10–30 seconds on a modern laptop; the activity log shows
-  progress live.
-</p>
-<p>
-  If you have a lot of photos to import, you don't need to sit and
-  watch — fineshyt keeps working in the background. Come back in an
-  hour and the gallery will be full.
-</p>
-<p>
-  <b>Want to stop early?</b> Click the red <b>Stop</b> button next to
-  the progress counter. The pipeline halts cleanly and any in-flight
-  photos finish without leaving the queue messy.
-</p>
 
 <hr/>
 
@@ -307,11 +285,9 @@
 
 <h3>2a. Open the gallery</h3>
 <p>
-  Click <b>Gallery →</b> in the top-right of any page (or visit
-  <a href="http://localhost:4000/gallery">http://localhost:4000/gallery</a>
-  directly). You'll see all the photos you imported, most-recent
-  first. Each one has the AI's notes underneath plus filter chips at
-  the top.
+  Click <b>Gallery</b> at the top of the app to see the photos you've
+  imported. Click one to see it in full. You can search descriptions, moods,
+  tags, projects and file names, or narrow by kind of photo and stars.
 </p>
 
 <h3>2b. Click stars to rate</h3>
@@ -327,6 +303,9 @@
   than a 5-minute deliberation. You're teaching it your taste, not
   curating a museum.
 </div>
+<p>
+  To go through photos one at a time, click <b>Review</b>.
+</p>
 
 <h3>2c. Skip the boring ones</h3>
 <p>
@@ -339,7 +318,7 @@
 
 <h2 id="step-3"><span class="step-num">3</span> Watch the MATCH badge appear</h2>
 <p>
-  After you've rated about 30 photos, fineshyt has enough signal to
+  After you've rated 20 photos, fineshyt has enough signal to
   start ranking the unrated ones. Photos that fit your taste pattern
   get a <b>MATCH</b> badge in the gallery; the badge means "based on
   what you liked, this one probably belongs in your keepers."
@@ -352,13 +331,14 @@
   <li><b>All</b> — everything (default)</li>
   <li><b>Match</b> — only the photos the model thinks you'd like</li>
   <li><b>No match</b> — the rest, useful for spot-checking the model</li>
-  <li><b>Unrated</b> — photos you haven't given a star yet</li>
+  <li><b>Bursts</b> and <b>Copies</b> — near-identical shots, grouped together</li>
+  <li><b>Rejected</b> — photos you turned down, in case you change your mind</li>
 </ul>
 
 <div class="note">
-  <b>The model gets sharper around 150 ratings.</b> Below 30 ratings
-  the recommendations are noisy — the model is undertrained. Between
-  30 and 150 it's roughly useful. Past 150 it starts reflecting your
+  <b>The model gets sharper around 150 ratings.</b> Early on
+  the recommendations are noisy — the model is undertrained. By
+  30 to 150 it's roughly useful. Past 150 it starts reflecting your
   taste in genuinely surprising ways. There's no upper limit; rate as
   many as you feel like.
 </div>
@@ -378,22 +358,14 @@
 <p>
   Photographers fire bursts. fineshyt notices when ten frames were
   taken within a few seconds of each other and look visually similar,
-  and groups them as a "burst." In the gallery, bursts appear as one
-  representative photo with a small badge showing the group size.
+  and groups them as a "burst." Open the <b>Bursts</b> tab in the gallery to
+  see each group with its suggested keeper marked. <b>Inspect</b> the frames
+  up close, or click <b>Keep best</b> to keep that one and reject the rest.
 </p>
-<p>
-  Click the burst to expand it. Inside you'll see all frames in the
-  group with the sharpest one highlighted. Two buttons:
-</p>
-<ul>
-  <li><b>Keep best</b> — keeps the sharpest frame, rejects the rest in one click</li>
-  <li><b>Keep all</b> — leaves them all visible if you actually want every shot</li>
-</ul>
 <p>
   Rejected photos don't get deleted from your hard drive — fineshyt
-  only marks them so they don't clutter your gallery view. You can
-  still find them under the "No match" or "Unrated" filters if you
-  change your mind.
+  only marks them so they don't clutter your gallery view. Changed your
+  mind? Click <b>Restore</b> in the <b>Rejected</b> tab.
 </p>
 
 <hr/>
@@ -408,41 +380,26 @@
 
 <h3>5a. Assign a project</h3>
 <p>
-  In the gallery, each photo has a <b>Project</b> field next to its
-  metadata. Type a name — anything memorable like
-  <code>2024-spring-roll-01</code> or <code>amelia-and-josh-wedding</code> —
-  and hit Save. Photos with the same name are grouped under that
-  project.
+  Hover over a photo in the gallery and type a <b>project</b> name — anything
+  memorable like <code>amelia-and-josh-wedding</code>. To do many at once,
+  select them first. The <b>Projects</b> page shows each group together.
 </p>
 
-<h3>5b. Export approved photos</h3>
+<h3>5b. Export a project</h3>
 <p>
-  When you're ready to publish a project, fineshyt exports the
-  approved photos plus a <code>photos.json</code> manifest your blog
-  or portfolio site can read. From PowerShell or Terminal, in the
-  fineshyt folder:
+  There's no export button in the app yet. If you run fineshyt from its
+  source code, this command in the <code>orchestrator</code> folder writes
+  web-ready copies and a <code>manifest.json</code> for a blog or portfolio.
+  It needs <code>cwebp</code> installed:
 </p>
-<pre>docker compose exec orchestrator /app/bin/orchestrator eval "Mix.Tasks.Fineshyt.Export.run([\"--target\", \"/photos/exports/wedding\"])"</pre>
-<p>
-  That writes the JPEGs and the manifest into the folder you point at.
-  "Approved" means a photo is rated <em>and</em> one of: rated 4 or
-  more stars, Chef's Picked, or above the MATCH threshold. Unrated
-  photos never export — the whole point is that you had an opinion
-  about them first.
-</p>
-
-<div class="tip">
-  <b>Export is additive.</b> Running it again won't overwrite or
-  duplicate; existing files are skipped. Safe to re-run after rating
-  more photos and want to refresh the export folder.
-</div>
+<pre>mix fineshyt.export --collection wedding --min-rating 4</pre>
 
 <hr/>
 
 <h2 id="next">Where to go from here</h2>
 <p>
   That's the whole loop. <b>Import → Rate → Match → Group → Export.</b>
-  After your first session of 30+ ratings the model starts feeling
+  After your first session of 20+ ratings the model starts feeling
   responsive; after a few hundred it starts feeling like it gets you.
 </p>
 <p>

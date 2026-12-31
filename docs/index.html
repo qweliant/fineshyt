@@ -224,7 +224,6 @@
   <span class="micro">fineshyt · archival system</span>
   <nav class="links">
     <a href="download.html">Download</a>
-    <a href="install-windows.html">Install</a>
     <a href="using-fineshyt.html">How to use</a>
     <a href="https://github.com/qweliant/fineshyt">GitHub</a>
   </nav>
@@ -249,8 +248,7 @@
       Free. Private. Runs on your own machine.
     </p>
     <div class="cta">
-      <a href="download.html" class="btn primary">Download for Windows →</a>
-      <a href="install-windows.html" class="btn secondary">Install with Docker →</a>
+      <a href="download.html" class="btn primary">Download for Windows or Mac →</a>
       <a href="using-fineshyt.html" class="btn secondary">How to use it →</a>
       <a href="https://github.com/qweliant/fineshyt" class="btn secondary">View on GitHub</a>
     </div>
@@ -272,7 +270,7 @@
         <p>
           Every photo gets a sharpness score (focus check) and an exposure
           score (clipped highlights/shadows) computed on the full-resolution
-          original. Sort by either, independent of style.
+          original, whatever its style.
         </p>
       </div>
       <div class="card">
@@ -302,49 +300,29 @@
       <ul>
         <li><b>Local-first.</b> Your photos never leave your machine. No cloud upload, no subscription, no rate limits.</li>
         <li><b>Learns your taste.</b> Most culling tools score against a generic "good photo" model. fineshyt's preference model is trained on <em>your</em> ratings, so its definition of a keeper is yours.</li>
-        <li><b>Reads RAW + TIFF.</b> CR2, CR3, NEF, ARW, DNG, RAF, ORF, DNG, plus 16-bit TIFFs — opened natively, not pre-converted.</li>
-        <li><b>Open source.</b> MIT-licensed, self-hostable, hackable. No vendor lock-in.</li>
+        <li><b>Reads RAW + TIFF.</b> CR2, CR3, NEF, ARW, DNG, RAF, ORF and more, plus 8- and 16-bit TIFFs. No converting them first.</li>
+        <li><b>Open source.</b> GPLv3-licensed, self-hostable, hackable. No vendor lock-in.</li>
       </ul>
     </div>
   </section>
 
   <section id="install" class="install">
     <span class="micro" style="color:#a09c95;">Install</span>
-    <h2>One command after Docker is installed.</h2>
-    <p>
-      The fineshyt install assumes <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>
-      and <a href="https://ollama.com/download">Ollama</a> are on your machine
-      (both have one-click installers). After that:
-    </p>
-    <pre>git clone https://github.com/qweliant/fineshyt.git
-cd fineshyt
-make compose       # creates .env, generates a secret, builds, starts</pre>
-    <p>
-      First run, edit <code>.env</code> to point <code>PHOTO_LIBRARY</code> at
-      the folder where your photos live, then re-run <code>make compose</code>.
-      Open <a href="http://localhost:4000">http://localhost:4000</a> when
-      it's done starting up. The first build downloads ML models (~3 GB) — go
-      get coffee.
-    </p>
-
-    <p style="margin-top: 28px;">
-      <b class="sans">Photos on multiple drives?</b> Set <code>PHOTO_LIBRARIES</code>
-      in <code>.env</code> instead — colon-separated:
-    </p>
-    <pre>PHOTO_LIBRARIES=/Volumes/Drive1:/Volumes/Backup-2024:/Users/me/Pictures</pre>
-    <p>
-      Each drive gets its own clickable chip in the gallery's Directory
-      field, and you type real paths (<code>/Volumes/Drive1/Wedding-2024</code>)
-      instead of a translated <code>/photos/...</code> path.
-    </p>
+    <h2>One installer. No command line.</h2>
+    <ol>
+      <li><a href="download.html">Download fineshyt</a> for Windows or an Apple Silicon Mac, and install it.</li>
+      <li>Open it and leave it open while it downloads its AI models. That's about 7&nbsp;GB, once.</li>
+      <li>Pick a folder of photos. They show up as soon as they're ready, and descriptions fill in after.</li>
+    </ol>
 
     <p style="margin-top: 26px;">
-      Step-by-step Windows guide:
-      <a href="install-windows.html">install-windows.html</a> ·
-      Once it's running, the
-      <a href="using-fineshyt.html">how-to-use guide</a> walks you through
-      importing photos and rating them ·
-      Other platforms: <a href="https://github.com/qweliant/fineshyt#running-it">README</a>
+      The <a href="using-fineshyt.html">how-to-use guide</a> walks you through
+      importing photos and rating them.
+    </p>
+    <p>
+      <b class="sans">Running it on a server, or want Docker?</b> See the
+      <a href="https://github.com/qweliant/fineshyt#running-it">README</a>, or the
+      <a href="install-windows.html">Docker on Windows guide</a>.
     </p>
   </section>
 
@@ -353,33 +331,34 @@ make compose       # creates .env, generates a secret, builds, starts</pre>
     <h2>Quick answers.</h2>
 
     <p><b class="sans">Does it modify my photos?</b><br/>
-    No. The source directory is mounted read-only. fineshyt makes resized JPEG
-    copies for the AI worker, the originals are never touched.</p>
+    No. fineshyt makes smaller JPEG copies to work with and leaves your
+    originals where they are.</p>
 
     <p style="margin-top: 24px;"><b class="sans">Does it work offline?</b><br/>
-    Yes, with Ollama as the LLM. The first run pulls models (Ollama's
-    LLaVA + a CLIP image encoder), after that the whole pipeline is local.</p>
+    Yes. The first launch and first import download the AI models, about
+    9&nbsp;GB in all. After that everything runs on your computer.</p>
 
     <p style="margin-top: 24px;"><b class="sans">Hardware requirements?</b><br/>
-    16 GB RAM is comfortable. 8 GB works but you'll feel it. Apple Silicon,
-    modern Intel/AMD, or any GPU Ollama supports. SSD strongly recommended
-    if your library is large.</p>
+    An Apple Silicon Mac or a 64-bit Windows PC, with 16 GB of memory and
+    about 15 GB of free disk space. On Windows it uses your graphics card when
+    it can, and the processor when it can't, which is much slower.</p>
 
     <p style="margin-top: 24px;"><b class="sans">How many photos before it gets useful?</b><br/>
-    The taste model needs ~30 ratings to start producing useful scores and
-    ~150 to feel sharp. Burst detection and technical scores work on photo
+    The taste model starts scoring after 20 ratings, and gets sharper as you
+    rate more, up to 150 or so and beyond. Burst detection and technical scores work on photo
     one.</p>
 
     <p style="margin-top: 24px;"><b class="sans">Where do I report bugs / suggest features?</b><br/>
-    <a href="https://github.com/qweliant/fineshyt/issues">GitHub Issues</a>.
-    Or email — see the README.</p>
+    Click <b>Report a problem</b> in the app, email
+    <a href="mailto:dmtorcode@tutanota.com">dmtorcode@tutanota.com</a>, or open a
+    <a href="https://github.com/qweliant/fineshyt/issues">GitHub issue</a>.</p>
   </section>
 
 </main>
 
 <footer>
   built by <a href="https://qwelian.com">Qwelian D. Tanner</a> ·
-  <a href="https://github.com/qweliant/fineshyt">source</a> · MIT licensed
+  <a href="https://github.com/qweliant/fineshyt">source</a> · GPLv3 licensed
 </footer>
 
 </body>
