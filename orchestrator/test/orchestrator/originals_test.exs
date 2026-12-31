@@ -86,8 +86,10 @@ defmodule Orchestrator.OriginalsTest do
     view |> element("button", "Export originals") |> render_click()
     assert has_element?(view, "#export-form")
 
-    # The button on the Projects page goes straight to the form.
-    {:ok, view, _} = live(conn, "/projects")
+    # Filtering the gallery by project offers it too, straight to the form.
+    {:ok, view, _} = live(conn, "/gallery")
+    refute has_element?(view, "a", "Export originals")
+    render_click(view, "set_project_filter", %{"project" => "Print"})
     link = element(view, "a", "Export originals")
     {:ok, view, _} = link |> render_click() |> follow_redirect(conn)
 

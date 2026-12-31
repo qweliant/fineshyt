@@ -1537,11 +1537,18 @@ defmodule OrchestratorWeb.GalleryLive do
       <Layouts.site_header active={:gallery} flash={@flash} />
 
       <div class="px-6 py-8 md:px-10">
-        <div class="mb-6 flex items-baseline gap-3">
+        <div class="mb-6 flex flex-wrap items-baseline gap-3">
           <h1 class="text-4xl font-black tracking-tight">Gallery</h1>
           <span class="font-sans text-sm tabular-nums text-ink-soft">
             {@total} {if @total == 1, do: "photo", else: "photos"}
           </span>
+          <.link
+            :if={@project_filter not in [nil, ""]}
+            navigate={~p"/projects?#{%{p: @project_filter, export: 1}}"}
+            class="ml-auto rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
+          >
+            Export originals
+          </.link>
         </div>
 
         <%!-- Search + Sort bar (hidden on Bursts/Copies — those tabs replace the whole view) --%>
