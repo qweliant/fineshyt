@@ -159,6 +159,20 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
+  `{file name, original's path or nil}` for every photo in a project that isn't
+  rejected, for `Orchestrator.Originals`. `stars` is as in `list_photos/1`.
+  """
+  def list_originals(project, stars \\ nil) do
+    base_query(:all)
+    |> narrow(project: project, stars: stars)
+    |> order_by([p], p.id)
+    |> select([p], {p.source_path, p.file_path})
+    |> Repo.all()
+    |> Enum.uniq_by(fn {source, file} -> source || file end)
+    |> Enum.map(fn {source, file} -> {Path.basename(source || file || "unknown"), source} end)
+  end
+
+  @doc """
   Lightweight projection of the filtered photo set for vibe ranking.
 
   Returns `{id, suggested_tags, preference_score}` tuples only — crucially NOT

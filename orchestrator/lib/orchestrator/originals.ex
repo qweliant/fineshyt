@@ -1,0 +1,197 @@
+defmodule Orchestrator.Originals do
+  @moduledoc """
+  Copies a project's original files to a folder, for editing and printing.
+
+  One export runs at a time, in the background, so leaving the page doesn't
+  stop it. Files already in the folder are never overwritten: the same photo is
+  skipped, which also lets a stopped export carry on, and a different one with
+  the same name gets a number.
+  """
+
+  use GenServer
+
+  alias Orchestrator.{Photos, Sidecars}
+
+  @topic "originals"
+  # Copied under this name first, so a half-copied photo never looks finished.
+  @partial "fineshyt-export.part"
+  # Some memory card formats only keep every other second.
+  @mtime_slack 2
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, nil, name: opts[:name] || __MODULE__)
+
+  def subscribe, do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, @topic)
+
+  @doc """
+  The current or last export since the app opened, or `nil`:
+
+    * `:project`, `:folder`, `:total`
+    * `:copied`, `:already_there` — how many photos
+    * `:missing` — names of photos whose original can't be found
+    * `:failed` — `{name, reason}` for each that couldn't be copied
+    * `:state` — `:running`, `:done`, `:stopped`, `:full` or `:crashed`
+  """
+  def status(server \\ __MODULE__), do: GenServer.call(server, :status)
+
+  @doc """
+  Start copying. `stars` is as in `Photos.list_photos/1`, or `nil` for all.
+  """
+  def start(project, folder, stars \\ nil, server \\ __MODULE__) do
+    photos = Photos.list_originals(project, stars)
+
+    cond do
+      Path.type(folder) != :absolute or not File.dir?(folder) -> {:error, :no_folder}
+      photos == [] -> {:error, :no_photos}
+      true -> GenServer.call(server, {:start, project, Path.expand(folder), photos})
+    end
+  end
+
+  def stop(server \\ __MODULE__), do: GenServer.call(server, :stop)
+
+  @impl GenServer
+  def init(_), do: {:ok, %{export: nil, task: nil}}
+
+  @impl GenServer
+  def handle_call(:status, _from, state), do: {:reply, state.export, state}
+
+  def handle_call({:start, _, _, _}, _from, %{task: %Task{}} = state),
+    do: {:reply, {:error, :busy}, state}
+
+  def handle_call({:start, project, folder, photos}, _from, state) do
+    export = %{
+      project: project,
+      folder: folder,
+      total: length(photos),
+      copied: 0,
+      already_there: 0,
+      missing: [],
+      failed: [],
+      state: :running
+    }
+
+    server = self()
+
+    task =
+      Task.Supervisor.async_nolink(Orchestrator.TaskSupervisor, fn ->
+        copy_all(photos, folder, &send(server, {:copied, &1, &2}))
+      end)
+
+    {:reply, :ok, update(%{state | task: task}, export)}
+  end
+
+  def handle_call(:stop, _from, %{task: %Task{} = task} = state) do
+    Task.shutdown(task, :brutal_kill)
+    {:reply, :ok, finish(state, :stopped)}
+  end
+
+  def handle_call(:stop, _from, state), do: {:reply, :ok, state}
+
+  @impl GenServer
+  def handle_info({:copied, name, result}, %{export: export} = state) do
+    export =
+      case result do
+        :copied -> Map.update!(export, :copied, &(&1 + 1))
+        :already_there -> Map.update!(export, :already_there, &(&1 + 1))
+        :missing -> Map.update!(export, :missing, &(&1 ++ [name]))
+        {:error, reason} -> Map.update!(export, :failed, &(&1 ++ [{name, reason}]))
+      end
+
+    {:noreply, update(state, export)}
+  end
+
+  def handle_info({ref, result}, %{task: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish(state, result)}
+  end
+
+  def handle_info({:DOWN, ref, _, _, _}, %{task: %Task{ref: ref}} = state),
+    do: {:noreply, finish(state, :crashed)}
+
+  def handle_info(_, state), do: {:noreply, state}
+
+  defp finish(state, result) do
+    File.rm(Path.join(state.export.folder, @partial))
+    update(%{state | task: nil}, %{state.export | state: result})
+  end
+
+  defp update(state, export) do
+    Phoenix.PubSub.broadcast(Orchestrator.PubSub, @topic, {:originals, export})
+    %{state | export: export}
+  end
+
+  # ── copying ───────────────────────────────────────────────────────────────
+
+  defp copy_all(photos, folder, report) do
+    Enum.reduce_while(photos, :done, fn {name, source}, _ ->
+      case copy_photo(source, folder) do
+        {:error, :enospc} ->
+          {:halt, :full}
+
+        result ->
+          report.(name, result)
+          {:cont, :done}
+      end
+    end)
+  end
+
+  defp copy_photo(nil, _folder), do: :missing
+
+  defp copy_photo(source, folder) do
+    case File.stat(source, time: :posix) do
+      {:ok, %{type: :regular} = stat} ->
+        {result, target} = free_name(Path.join(folder, Path.basename(source)), stat)
+
+        with :ok <- if(result == :new, do: copy(source, target, stat), else: :ok),
+             :ok <- copy_sidecar(source, target),
+             do: if(result == :new, do: :copied, else: :already_there)
+
+      {:error, reason} when reason not in [:enoent, :enotdir] ->
+        {:error, reason}
+
+      _ ->
+        :missing
+    end
+  end
+
+  # Edits made outside Fineshyt. One that's already there may hold newer ones.
+  defp copy_sidecar(source, target) do
+    sidecar = Sidecars.path_for(source)
+    target = Sidecars.path_for(target)
+
+    case File.stat(sidecar, time: :posix) do
+      {:ok, %{type: :regular} = stat} ->
+        if File.exists?(target), do: :ok, else: copy(sidecar, target, stat)
+
+      _ ->
+        :ok
+    end
+  end
+
+  # `photo.tif`, or `photo (2).tif` if that's a different photo, and so on.
+  defp free_name(path, stat, n \\ 1) do
+    root = Path.rootname(path)
+    target = if n == 1, do: path, else: "#{root} (#{n})#{Path.extname(path)}"
+
+    case File.stat(target, time: :posix) do
+      {:error, _} ->
+        {:new, target}
+
+      {:ok, there} ->
+        same? = there.size == stat.size and abs(there.mtime - stat.mtime) <= @mtime_slack
+        if same?, do: {:already_there, target}, else: free_name(path, stat, n + 1)
+    end
+  end
+
+  # Not `File.cp/2`: it would copy "read-only" too, and these are for editing.
+  defp copy(source, target, stat) do
+    partial = Path.join(Path.dirname(target), @partial)
+
+    with {:ok, size} when size == stat.size <- File.copy(source, partial),
+         :ok <- File.touch(partial, stat.mtime) do
+      File.rename(partial, target)
+    else
+      {:ok, _} -> {:error, :incomplete}
+      error -> error
+    end
+  end
+end

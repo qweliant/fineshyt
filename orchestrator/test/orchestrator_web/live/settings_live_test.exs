@@ -48,7 +48,6 @@ defmodule OrchestratorWeb.SettingsLiveTest do
 
     saved = Jason.decode!(File.read!(ctx.settings))
     assert %{"run_on" => "RTX 3050 Ti", "effort" => "light", "saved_at" => _} = saved
-    if dir = System.get_env("SHOT_DIR"), do: File.write!(Path.join(dir, "page.html"), html)
 
     {:ok, view, _} = live(conn, "/settings")
     assert has_element?(view, ~s(input[value="RTX 3050 Ti"][checked]))

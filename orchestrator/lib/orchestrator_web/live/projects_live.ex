@@ -1,23 +1,34 @@
 defmodule OrchestratorWeb.ProjectsLive do
   use OrchestratorWeb, :live_view
 
-  alias Orchestrator.Photos
+  alias Orchestrator.{FolderPicker, Originals, Photos}
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
-    if connected?(socket), do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+      Originals.subscribe()
+    end
 
     {:ok,
      socket
      |> assign(:selected_project, nil)
      |> assign(:project_photos, [])
-     |> assign(:projects, Photos.list_projects_with_covers())}
+     |> assign(:project_count, 0)
+     |> assign(:projects, Photos.list_projects_with_covers())
+     |> assign(:export, Originals.status())
+     |> assign(:export_open, false)
+     |> assign(:export_form, %{"folder" => "", "stars" => ""})
+     |> assign(:export_error, nil)
+     |> assign(:can_browse, FolderPicker.available?())}
   end
 
   @impl Phoenix.LiveView
   def handle_params(%{"p" => project}, _uri, socket) do
-    photos = Photos.list_photos(filter: :all, project: project, sort: :score_desc, page: 1)
-    {:noreply, socket |> assign(:selected_project, project) |> assign(:project_photos, photos)}
+    {:noreply,
+     socket
+     |> assign(selected_project: project, export_open: false, export_error: nil)
+     |> load_project()}
   end
 
   def handle_params(_params, _uri, socket) do
@@ -29,13 +40,61 @@ defmodule OrchestratorWeb.ProjectsLive do
   @impl Phoenix.LiveView
   def handle_event("remove_from_project", %{"id" => id}, socket) do
     Photos.set_project(String.to_integer(id), "")
-    project = socket.assigns.selected_project
-    photos = Photos.list_photos(filter: :all, project: project, sort: :score_desc, page: 1)
 
+    {:noreply, socket |> load_project() |> assign(:projects, Photos.list_projects_with_covers())}
+  end
+
+  def handle_event("toggle_export", _params, socket),
+    do: {:noreply, update(socket, :export_open, &(not &1))}
+
+  def handle_event("change_export", params, socket) do
+    form = Map.take(params, ["folder", "stars"])
+    {:noreply, socket |> update(:export_form, &Map.merge(&1, form)) |> assign(:export_error, nil)}
+  end
+
+  def handle_event("browse", _params, socket) do
     {:noreply,
-     socket
-     |> assign(:project_photos, photos)
-     |> assign(:projects, Photos.list_projects_with_covers())}
+     start_async(socket, :browse, fn -> FolderPicker.pick("Choose where to put the photos") end)}
+  end
+
+  def handle_event("export", params, socket) do
+    form = Map.merge(socket.assigns.export_form, Map.take(params, ["folder", "stars"]))
+    stars = if form["stars"] == "4", do: "4"
+    folder = String.trim(form["folder"])
+    socket = assign(socket, :export_form, form)
+
+    case Originals.start(socket.assigns.selected_project, folder, stars) do
+      :ok -> {:noreply, assign(socket, export_open: false, export_error: nil)}
+      {:error, reason} -> {:noreply, assign(socket, :export_error, export_error(reason))}
+    end
+  end
+
+  def handle_event("stop_export", _params, socket) do
+    Originals.stop()
+    {:noreply, socket}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_async(:browse, {:ok, {:ok, folder}}, socket) do
+    {:noreply,
+     socket |> update(:export_form, &Map.put(&1, "folder", folder)) |> assign(:export_error, nil)}
+  end
+
+  def handle_async(:browse, {:ok, :cancelled}, socket), do: {:noreply, socket}
+
+  def handle_async(:browse, _, socket) do
+    error = "The folder window didn't open. Paste the folder's path instead."
+    {:noreply, assign(socket, :export_error, error)}
+  end
+
+  defp export_error(:no_folder), do: "That folder doesn't exist. Choose another one."
+  defp export_error(:no_photos), do: "No photos in this project have 4 stars or more."
+  defp export_error(:busy), do: "Another export is still running. Wait for it, or stop it first."
+
+  defp load_project(socket) do
+    opts = [filter: :all, project: socket.assigns.selected_project]
+    photos = Photos.list_photos([sort: :score_desc, page: 1] ++ opts)
+    assign(socket, project_photos: photos, project_count: Photos.count_photos(opts))
   end
 
   # ── pubsub ────────────────────────────────────────────────────────────────
@@ -45,6 +104,8 @@ defmodule OrchestratorWeb.ProjectsLive do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
+  def handle_info({:originals, export}, socket), do: {:noreply, assign(socket, :export, export)}
+
   def handle_info({:photo_ready, _id}, socket) do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
@@ -52,6 +113,80 @@ defmodule OrchestratorWeb.ProjectsLive do
   def handle_info(_unhandled, socket), do: {:noreply, socket}
 
   # ── render ────────────────────────────────────────────────────────────────
+
+  defp photos(1), do: "1 photo"
+  defp photos(n), do: "#{n} photos"
+
+  attr :export, :map, required: true
+
+  defp export_status(assigns) do
+    export = assigns.export
+    done = export.copied + export.already_there + length(export.missing) + length(export.failed)
+    assigns = assign(assigns, done: done, percent: round(done * 100 / export.total))
+
+    ~H"""
+    <section
+      id="export-status"
+      class="mb-10 max-w-3xl rounded-3xl border border-line bg-white p-6 font-sans text-sm"
+    >
+      <div class="flex items-start justify-between gap-4">
+        <p role="status" class="font-semibold">
+          <%= case @export.state do %>
+            <% :running -> %>
+              Copying “{@export.project}”: {@done} of {@export.total}
+            <% :done -> %>
+              Finished exporting “{@export.project}”
+            <% :stopped -> %>
+              Stopped exporting “{@export.project}”
+            <% :full -> %>
+              There's no space left in that folder. Free some up, then export again to carry on.
+            <% :crashed -> %>
+              Something went wrong exporting “{@export.project}”. Export again to carry on.
+          <% end %>
+        </p>
+        <button
+          :if={@export.state == :running}
+          type="button"
+          phx-click="stop_export"
+          class="shrink-0 rounded-full border border-line px-4 py-2 transition-colors hover:bg-kitty-soft"
+        >
+          Stop
+        </button>
+      </div>
+      <div :if={@export.state == :running} class="mt-3 h-3 overflow-hidden rounded-full bg-kitty-soft">
+        <div class="h-full rounded-full bg-kitty transition-[width]" style={"width: #{@percent}%"}>
+        </div>
+      </div>
+      <p class="mt-2 text-ink-soft">
+        {photos(@export.copied)} copied to
+        <span class="select-all break-all text-ink">{@export.folder}</span><span :if={
+          @export.already_there > 0
+        }>, {@export.already_there} already there</span>.
+      </p>
+      <div :if={@export.missing != []} class="mt-4">
+        <p class="font-semibold">
+          {photos(length(@export.missing))} couldn't be found
+        </p>
+        <p class="text-ink-soft">
+          Is the drive or card they came from plugged in? If so, they may have been moved.
+        </p>
+        <p class="mt-1 max-h-32 overflow-y-auto break-words">{Enum.join(@export.missing, ", ")}</p>
+      </div>
+      <div :if={@export.failed != []} class="mt-4">
+        <p class="font-semibold">{photos(length(@export.failed))} couldn't be copied</p>
+        <ul class="mt-1 max-h-32 overflow-y-auto">
+          <li :for={{name, reason} <- @export.failed}>{name}: {failure(reason)}</li>
+        </ul>
+      </div>
+    </section>
+    """
+  end
+
+  defp failure(:eacces), do: "no permission to read it or to write to that folder"
+  defp failure(:erofs), do: "that folder is read-only"
+  defp failure(:efbig), do: "too big for that drive's format"
+  defp failure(:incomplete), do: "the copy came out incomplete"
+  defp failure(reason), do: reason |> :file.format_error() |> to_string()
 
   @impl Phoenix.LiveView
   def render(assigns) do
@@ -76,7 +211,7 @@ defmodule OrchestratorWeb.ProjectsLive do
                 {@selected_project}
               </h1>
               <p class="mt-2 font-sans text-sm text-ink-soft">
-                {length(@project_photos)} photo{if length(@project_photos) != 1, do: "s"}
+                {photos(@project_count)}
                 <span class="font-sans text-sm not-italic text-gray-400 ml-2">
                   ·
                   <.link
@@ -99,7 +234,82 @@ defmodule OrchestratorWeb.ProjectsLive do
               Hover over a photo in the gallery to add it to a project.
             </div>
           <% end %>
+          <button
+            :if={@selected_project && @project_count > 0}
+            type="button"
+            phx-click="toggle_export"
+            aria-expanded={to_string(@export_open)}
+            class="mt-4 shrink-0 rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95 md:mt-0"
+          >
+            Export originals
+          </button>
         </div>
+
+        <.export_status :if={@export} export={@export} />
+
+        <form
+          :if={@selected_project && @export_open}
+          id="export-form"
+          phx-change="change_export"
+          phx-submit="export"
+          class="mb-10 max-w-3xl rounded-3xl bg-kitty-soft p-6 font-sans text-sm"
+        >
+          <p>
+            Copies the full-quality files from your camera to a folder, ready to edit or print.
+            Your originals stay where they are.
+          </p>
+
+          <fieldset class="mt-5 flex flex-wrap gap-x-6 gap-y-2">
+            <legend class="mb-2 font-semibold">Which photos</legend>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="stars"
+                value=""
+                checked={@export_form["stars"] != "4"}
+                class="accent-ink"
+              /> All of them
+            </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input
+                type="radio"
+                name="stars"
+                value="4"
+                checked={@export_form["stars"] == "4"}
+                class="accent-ink"
+              /> 4 stars and up
+            </label>
+          </fieldset>
+
+          <label for="export-folder" class="mt-5 mb-2 block font-semibold">Copy them to</label>
+          <div class="flex flex-wrap gap-3">
+            <input
+              id="export-folder"
+              type="text"
+              name="folder"
+              value={@export_form["folder"]}
+              autocomplete="off"
+              placeholder="Choose a folder"
+              class="min-w-0 flex-1 rounded-full border border-line bg-white px-5 py-3 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty"
+            />
+            <button
+              :if={@can_browse}
+              type="button"
+              phx-click="browse"
+              class="rounded-full border border-line bg-white px-6 py-3 transition-colors hover:border-kitty"
+            >
+              Browse
+            </button>
+            <button
+              type="submit"
+              disabled={String.trim(@export_form["folder"]) == ""}
+              class="rounded-full bg-kitty px-6 py-3 font-semibold transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Export
+            </button>
+          </div>
+          <p :if={@export_error} role="alert" class="mt-3 text-[#a3324f]">{@export_error}</p>
+        </form>
 
         <%!-- Project overview grid --%>
         <%= if is_nil(@selected_project) do %>
