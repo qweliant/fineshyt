@@ -24,10 +24,14 @@ defmodule OrchestratorWeb.ProjectsLive do
   end
 
   @impl Phoenix.LiveView
-  def handle_params(%{"p" => project}, _uri, socket) do
+  def handle_params(%{"p" => project} = params, _uri, socket) do
     {:noreply,
      socket
-     |> assign(selected_project: project, export_open: false, export_error: nil)
+     |> assign(
+       selected_project: project,
+       export_open: params["export"] == "1",
+       export_error: nil
+     )
      |> load_project()}
   end
 
@@ -234,16 +238,17 @@ defmodule OrchestratorWeb.ProjectsLive do
               Hover over a photo in the gallery to add it to a project.
             </div>
           <% end %>
-          <button
-            :if={@selected_project && @project_count > 0}
-            type="button"
-            phx-click="toggle_export"
-            aria-expanded={to_string(@export_open)}
-            class="mt-4 shrink-0 rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95 md:mt-0"
-          >
-            Export originals
-          </button>
         </div>
+
+        <button
+          :if={@selected_project && @project_count > 0}
+          type="button"
+          phx-click="toggle_export"
+          aria-expanded={to_string(@export_open)}
+          class="mb-6 w-full rounded-3xl bg-kitty px-8 py-7 font-sans text-2xl font-bold transition-colors hover:bg-[#ff9fb6]"
+        >
+          Export originals
+        </button>
 
         <.export_status :if={@export} export={@export} />
 
@@ -324,33 +329,41 @@ defmodule OrchestratorWeb.ProjectsLive do
           <% else %>
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
               <%= for proj <- @projects do %>
-                <.link navigate={~p"/projects?p=#{proj.name}"} class="group block">
-                  <div class="relative mb-3 aspect-[4/3] overflow-hidden rounded-2xl bg-gray-100">
-                    <%= if proj.cover_url do %>
-                      <img
-                        src={proj.cover_url}
-                        alt={proj.name}
-                        class="object-cover w-full h-full transition-transform duration-700 group-hover:scale-105"
-                      />
-                    <% else %>
-                      <div class="w-full h-full flex items-center justify-center">
-                        <span class="font-sans text-xs uppercase tracking-widest text-gray-300">
-                          no photos yet
-                        </span>
+                <div>
+                  <.link navigate={~p"/projects?p=#{proj.name}"} class="group block">
+                    <div class="relative mb-3 aspect-[4/3] overflow-hidden rounded-2xl bg-gray-100">
+                      <%= if proj.cover_url do %>
+                        <img
+                          src={proj.cover_url}
+                          alt={proj.name}
+                          class="object-cover w-full h-full transition-transform duration-700 group-hover:scale-105"
+                        />
+                      <% else %>
+                        <div class="w-full h-full flex items-center justify-center">
+                          <span class="font-sans text-xs uppercase tracking-widest text-gray-300">
+                            no photos yet
+                          </span>
+                        </div>
+                      <% end %>
+                      <div class="absolute inset-0 bg-[#111111]/0 group-hover:bg-[#111111]/20 transition-colors duration-300">
                       </div>
-                    <% end %>
-                    <div class="absolute inset-0 bg-[#111111]/0 group-hover:bg-[#111111]/20 transition-colors duration-300">
                     </div>
-                  </div>
-                  <div class="flex items-baseline justify-between">
-                    <h2 class="font-serif text-xl font-bold tracking-tight group-hover:text-gray-600 transition-colors">
-                      {proj.name}
-                    </h2>
-                    <span class="font-sans text-xs text-gray-400 uppercase tracking-widest">
-                      {proj.count}
-                    </span>
-                  </div>
-                </.link>
+                    <div class="flex items-baseline justify-between">
+                      <h2 class="font-serif text-xl font-bold tracking-tight group-hover:text-gray-600 transition-colors">
+                        {proj.name}
+                      </h2>
+                      <span class="font-sans text-xs text-gray-400 uppercase tracking-widest">
+                        {proj.count}
+                      </span>
+                    </div>
+                  </.link>
+                  <.link
+                    navigate={~p"/projects?#{%{p: proj.name, export: 1}}"}
+                    class="mt-3 block rounded-2xl bg-kitty px-6 py-4 text-center font-sans text-lg font-bold transition-colors hover:bg-[#ff9fb6]"
+                  >
+                    Export originals
+                  </.link>
+                </div>
               <% end %>
             </div>
           <% end %>

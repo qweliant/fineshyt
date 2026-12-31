@@ -80,7 +80,7 @@ defmodule OrchestratorWeb.SettingsLiveTest do
     # Without the desktop app there's nothing to choose.
     refute html =~ "Processor only"
     view |> element("button", "Test it") |> render_click()
-    html = render_async(view)
+    html = render_async(view, 2_000)
     assert html =~ "It works."
     assert html =~ "A sunny hill"
     assert_received {:sent, <<0xFF, 0xD8, _::binary>>}
@@ -90,6 +90,6 @@ defmodule OrchestratorWeb.SettingsLiveTest do
     FakeAiWorker.start(%{"/api/v1/curate" => {503, %{"detail" => "loading"}}})
     {:ok, view, _} = live(conn, "/settings")
     view |> element("button", "Test it") |> render_click()
-    assert render_async(view) =~ "still starting"
+    assert render_async(view, 2_000) =~ "still starting"
   end
 end

@@ -84,6 +84,12 @@ defmodule Orchestrator.OriginalsTest do
     {:ok, view, html} = live(conn, "/projects?p=Print")
     assert html =~ "2 photos"
     view |> element("button", "Export originals") |> render_click()
+    assert has_element?(view, "#export-form")
+
+    # The button on the Projects page goes straight to the form.
+    {:ok, view, _} = live(conn, "/projects")
+    link = element(view, "a", "Export originals")
+    {:ok, view, _} = link |> render_click() |> follow_redirect(conn)
 
     form = form(view, "#export-form")
     assert render_submit(form, %{"folder" => "/no/such/folder"}) =~ "folder doesn&#39;t exist"
