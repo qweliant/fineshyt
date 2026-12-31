@@ -138,7 +138,7 @@ defmodule Orchestrator.ProblemReportTest do
 
     report = ProblemReport.build(dir)
     refute report =~ "Anna"
-    assert report =~ "Version: 0.1.0"
+    assert report =~ "Version: #{Application.spec(:orchestrator, :vsn)}"
     assert report =~ "ConversionWorker .CR3 (try 3 of 3): API 500: cannot identify"
     assert report =~ "--- orchestrator.log"
     assert report =~ "\n  99%\noops [hidden] end\nthe end"
