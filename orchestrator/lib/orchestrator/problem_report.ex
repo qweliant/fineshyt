@@ -6,14 +6,14 @@ defmodule Orchestrator.ProblemReport do
   pastes it into their own email or a GitHub issue.
 
   The desktop shell passes what only it knows: `FINESHYT_VERSION`,
-  `FINESHYT_LOG_DIR` and, on Windows, `VISION_DEVICE`. It makes its own report
+  `FINESHYT_LOG_DIR` and `VISION_DEVICE_FILE`. It makes its own report
   when startup fails, because this app isn't running then.
   """
 
   alias Orchestrator.ErrorLog
   alias Orchestrator.ProblemReport.Redact
 
-  @logs ~w(orchestrator ai_worker llama-server llama-server-gpu)
+  @logs ~w(orchestrator ai_worker llama-server orchestrator-crash ai_worker-crash llama-server-crash)
   @tail_bytes 64 * 1024
   @tail_lines 80
   @max_line 400
@@ -96,9 +96,22 @@ defmodule Orchestrator.ProblemReport do
     "#{name} #{version} (#{arch})"
   end
 
-  # Only Windows has a choice to report.
+  @doc """
+  What the vision model runs on, or `nil`. Only Windows has a choice to report.
+
+  A file, because the shell moves the model to the CPU if the GPU lets it down.
+  """
+  def vision_device do
+    with path when is_binary(path) <- System.get_env("VISION_DEVICE_FILE"),
+         {:ok, name} when name != "" <- File.read(path) do
+      name
+    else
+      _ -> nil
+    end
+  end
+
   defp device do
-    case {System.get_env("VISION_DEVICE"), :os.type()} do
+    case {vision_device(), :os.type()} do
       {name, _} when is_binary(name) -> name
       {nil, {:unix, :darwin}} -> "Mac graphics (Metal)"
       _ -> "unknown"

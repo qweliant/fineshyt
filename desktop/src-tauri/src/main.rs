@@ -43,6 +43,7 @@ use std::fs::File;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,10 @@ const AI_WORKER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// line. Give up only when the download hasn't grown for this long.
 const LLAMA_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Crashes further back than this say nothing about the next one.
+const CRASH_MEMORY: Duration = Duration::from_secs(30 * 60);
+const MAX_SERVER_CRASHES: usize = 3;
 
 /// Path of the release binary INSIDE a bundled `.app` (relative to
 /// `Resources/`). The whole release tree (~46 MB) ships under `phoenix/`
@@ -130,6 +135,9 @@ struct LlamaServerChild(Mutex<Option<Child>>);
 struct LlamaDevice(Mutex<Device>);
 struct AiWorkerChild(Mutex<Option<Child>>);
 
+/// Set when the app is closing, so nothing gets started after `shutdown`.
+struct Closing(AtomicBool);
+
 /// Held for the life of the process; the OS drops the lock even on a crash.
 struct InstanceLock(Mutex<Option<File>>);
 
@@ -158,6 +166,9 @@ struct StartupState {
 
 struct StartupStateLock(Mutex<StartupState>);
 
+/// The bundled page; its address differs between systems.
+struct SplashUrl(Mutex<Option<tauri::Url>>);
+
 #[tauri::command]
 fn get_startup_state(state: tauri::State<'_, StartupStateLock>) -> StartupState {
     state.0.lock().unwrap().clone()
@@ -183,11 +194,15 @@ fn main() {
         .manage(LlamaServerChild(Mutex::new(None)))
         .manage(LlamaDevice(Mutex::new(Device::Default)))
         .manage(AiWorkerChild(Mutex::new(None)))
+        .manage(Closing(AtomicBool::new(false)))
         .manage(InstanceLock(Mutex::new(None)))
+        .manage(SplashUrl(Mutex::new(None)))
         .manage(StartupStateLock(Mutex::new(StartupState::default())))
         .invoke_handler(tauri::generate_handler![get_startup_state, open_logs])
         .setup(|app| {
             let app_handle = app.handle().clone();
+            *app.state::<SplashUrl>().0.lock().unwrap() =
+                app.get_webview_window("main").and_then(|w| w.url().ok());
             std::thread::spawn(move || run_startup_pipeline(&app_handle));
             Ok(())
         })
@@ -251,9 +266,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     );
     eprintln!("[fineshyt-desktop] startup: spawning ai_worker (PyApp launcher)");
     match spawn_ai_worker(app, &repo, ports) {
-        Ok(child) => {
-            *app.state::<AiWorkerChild>().0.lock().unwrap() = Some(child);
-        }
+        Ok(child) => keep_child(app, &app.state::<AiWorkerChild>().0, child),
         Err(e) => {
             emit_failure(app, "The photo analysis service couldn't start", REOPEN_HELP, &e);
             return;
@@ -368,12 +381,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     };
 
     let env = match release_env(app, &repo, &secret, ports) {
-        Ok(mut env) => {
-            if let Some(label) = app.state::<LlamaDevice>().0.lock().unwrap().label() {
-                env.push(("VISION_DEVICE", label));
-            }
-            env
-        }
+        Ok(env) => env,
         Err(e) => {
             emit_failure(app, "Fineshyt couldn't open its data folder", DATA_HELP, &e);
             return;
@@ -396,8 +404,7 @@ fn run_startup_pipeline(app: &AppHandle) {
         }
     };
 
-    // Stash the child so shutdown can find it.
-    *app.state::<OrchestratorChild>().0.lock().unwrap() = Some(child);
+    keep_child(app, &app.state::<OrchestratorChild>().0, child);
 
     eprintln!(
         "[fineshyt-desktop] startup: waiting for Phoenix on {PHOENIX_HOST}:{PHOENIX_PORT}"
@@ -413,6 +420,130 @@ fn run_startup_pipeline(app: &AppHandle) {
 
     eprintln!("[fineshyt-desktop] startup: Phoenix is up; telling the splash to navigate.");
     app.state::<StartupStateLock>().0.lock().unwrap().ready = true;
+
+    watch_services(app, &repo, ports, &env);
+}
+
+/// Restart services that stop while the app is open. Photos wait for them, so
+/// an import carries on by itself. Returns when the app closes.
+fn watch_services(app: &AppHandle, repo: &Path, ports: Ports, env: &[(&'static str, String)]) {
+    let orchestrator = app.state::<OrchestratorChild>();
+    let ai_worker = app.state::<AiWorkerChild>();
+    let llama = app.state::<LlamaServerChild>();
+    let services = [
+        ("orchestrator", &orchestrator.0),
+        ("ai_worker", &ai_worker.0),
+        ("llama-server", &llama.0),
+    ];
+    let mut crashes: [Crashes; 3] = Default::default();
+
+    while !app.state::<Closing>().0.load(Ordering::SeqCst) {
+        std::thread::sleep(WATCH_INTERVAL);
+        for ((name, slot), crashes) in services.iter().zip(&mut crashes) {
+            let restart_now = match check_alive(slot, name) {
+                Ok(()) => continue,
+                Err(e) => crashes.restart_due(Instant::now(), || {
+                    eprintln!("[fineshyt-desktop] {e}");
+                    // Starting over replaces the log, which says what happened.
+                    keep_crash_log(app, name);
+                }),
+            };
+            if app.state::<Closing>().0.load(Ordering::SeqCst) {
+                return;
+            }
+            if *name == "orchestrator" && crashes.times.len() > MAX_SERVER_CRASHES {
+                // There's no app without it, so say so instead of trying forever.
+                let detail = "The Fineshyt server keeps stopping.";
+                emit_failure(app, "Fineshyt stopped working", REOPEN_HELP, detail);
+                show_splash(app);
+                return;
+            }
+            if !restart_now {
+                continue;
+            }
+            eprintln!("[fineshyt-desktop] restarting {name}");
+            let result = match *name {
+                "orchestrator" => {
+                    spawn_orchestrator(app, repo, env).map(|c| keep_child(app, slot, c))
+                }
+                "ai_worker" => spawn_ai_worker(app, repo, ports).map(|c| keep_child(app, slot, c)),
+                _ => {
+                    // Once can be bad luck. Twice on the GPU, and the CPU is
+                    // slower but will get there.
+                    let device = app.state::<LlamaDevice>().0.lock().unwrap().clone();
+                    let device = match device {
+                        Device::Gpu(_) if crashes.times.len() > 1 => Device::Cpu,
+                        device => device,
+                    };
+                    start_llama_server(app, repo, ports.llama, device)
+                }
+            };
+            crashes.restarted();
+            if let Err(e) = result {
+                eprintln!("[fineshyt-desktop] {e}");
+            }
+        }
+    }
+}
+
+/// One service's recent crashes, and when it may next be restarted.
+#[derive(Default)]
+struct Crashes {
+    times: Vec<Instant>,
+    /// Set from noticing a crash until restarting.
+    restart_at: Option<Instant>,
+}
+
+impl Crashes {
+    /// Call while the service is down. Runs `on_crash` once per crash.
+    fn restart_due(&mut self, now: Instant, on_crash: impl FnOnce()) -> bool {
+        if self.restart_at.is_none() {
+            on_crash();
+            self.times.retain(|t| now.duration_since(*t) < CRASH_MEMORY);
+            self.times.push(now);
+            // Right away, then slower, so a service that can't run doesn't
+            // keep the computer busy.
+            let wait = match self.times.len() {
+                1 => 0,
+                2 => 10,
+                3 => 60,
+                _ => 300,
+            };
+            self.restart_at = Some(now + Duration::from_secs(wait));
+        }
+        self.restart_at.is_some_and(|at| now >= at)
+    }
+
+    fn restarted(&mut self) {
+        self.restart_at = None;
+    }
+}
+
+/// Track a service so `shutdown` can stop it, even if the app began closing
+/// while it was starting.
+fn keep_child(app: &AppHandle, slot: &Mutex<Option<Child>>, child: Child) {
+    *slot.lock().unwrap() = Some(child);
+    if app.state::<Closing>().0.load(Ordering::SeqCst) {
+        if let Some(child) = slot.lock().unwrap().take() {
+            kill_tree(child);
+        }
+    }
+}
+
+fn keep_crash_log(app: &AppHandle, name: &str) {
+    if let Some(log) = log_path(app, name) {
+        let _ = std::fs::copy(&log, log.with_file_name(format!("{name}-crash.log")));
+    }
+}
+
+/// Go back to the page the window opened with, which shows any failure.
+fn show_splash(app: &AppHandle) {
+    let url = app.state::<SplashUrl>().0.lock().unwrap().clone();
+    if let (Some(window), Some(url)) = (app.get_webview_window("main"), url) {
+        if let Err(e) = window.navigate(url) {
+            eprintln!("[fineshyt-desktop] couldn't show the error screen: {e}");
+        }
+    }
 }
 
 /// Ports for the services nobody but us talks to, so they can move freely.
@@ -855,9 +986,20 @@ fn start_llama_server(
     device: Device,
 ) -> Result<(), String> {
     let child = spawn_llama_server(app, repo, port, &device)?;
-    *app.state::<LlamaServerChild>().0.lock().unwrap() = Some(child);
+    keep_child(app, &app.state::<LlamaServerChild>().0, child);
+    // For the import screen, which outlives a switch to the CPU.
+    if let Ok(path) = vision_device_file(app) {
+        let _ = std::fs::write(path, device.label().unwrap_or_default());
+    }
     *app.state::<LlamaDevice>().0.lock().unwrap() = device;
     Ok(())
+}
+
+fn vision_device_file(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("vision-device"))
+        .map_err(|e| format!("couldn't resolve app_data_dir: {e}"))
 }
 
 /// Err if llama-server is gone for good. If it died on the GPU (too little
@@ -875,9 +1017,7 @@ fn check_llama_or_use_cpu(app: &AppHandle, repo: &Path, port: u16) -> Result<(),
     }
     eprintln!("[fineshyt-desktop] startup: {e} Trying again on the CPU.");
     // Starting over replaces the log, which says what went wrong on the GPU.
-    if let Some(log) = log_path(app, "llama-server") {
-        let _ = std::fs::copy(&log, log.with_file_name("llama-server-gpu.log"));
-    }
+    keep_crash_log(app, "llama-server");
     start_llama_server(app, repo, port, Device::Cpu)
 }
 
@@ -1116,6 +1256,7 @@ fn release_env(
         ("STATIC_UPLOADS_DIR", uploads_dir),
         // For "Report a problem" in the running app.
         ("FINESHYT_VERSION", version()),
+        ("VISION_DEVICE_FILE", vision_device_file(app)?.to_string_lossy().into_owned()),
     ];
     if let Some(dir) = log_path(app, "orchestrator").as_deref().and_then(Path::parent) {
         env.push(("FINESHYT_LOG_DIR", dir.to_string_lossy().into_owned()));
@@ -1214,6 +1355,7 @@ fn wait_until_listening(
 /// Kill every tracked child. Runs on window close and again on app exit;
 /// `take()` makes the second call a no-op.
 fn shutdown(app: &AppHandle) {
+    app.state::<Closing>().0.store(true, Ordering::SeqCst);
     let slots = [
         ("orchestrator", app.state::<OrchestratorChild>().inner().0.lock().unwrap().take()),
         ("llama-server", app.state::<LlamaServerChild>().inner().0.lock().unwrap().take()),
@@ -1396,6 +1538,32 @@ mod tests {
     /// Tests run in parallel, and one could be handed the port another has
     /// just let go of and expects to be free.
     static PORTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_crashing_service_restarts_at_once_then_ever_more_slowly() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut crashes = Crashes::default();
+        let mut logs_kept = 0;
+        let mut due = |crashes: &mut Crashes, s| crashes.restart_due(at(s), || logs_kept += 1);
+
+        assert!(due(&mut crashes, 0));
+        crashes.restarted();
+        // The second time it waits ten seconds, still counting one crash.
+        assert!(!due(&mut crashes, 20));
+        assert!(!due(&mut crashes, 29));
+        assert!(due(&mut crashes, 30));
+        crashes.restarted();
+        assert!(!due(&mut crashes, 50));
+        assert!(due(&mut crashes, 110));
+        crashes.restarted();
+        assert_eq!(crashes.times.len(), 3);
+
+        // Hours later, it's treated as a first crash again.
+        assert!(due(&mut crashes, 10_000));
+        assert_eq!(crashes.times.len(), 1);
+        assert_eq!(logs_kept, 4);
+    }
 
     #[test]
     fn pick_port_avoids_a_busy_port() {

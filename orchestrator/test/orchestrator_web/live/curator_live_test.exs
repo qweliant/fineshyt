@@ -21,8 +21,15 @@ defmodule OrchestratorWeb.CuratorLiveTest do
     assert render(view) =~ "0 photos ready to rate"
 
     # A reload picks the import back up.
-    System.put_env("VISION_DEVICE", "NVIDIA GeForce RTX 4060")
-    on_exit(fn -> System.delete_env("VISION_DEVICE") end)
+    file = Path.join(System.tmp_dir!(), "vision-device-#{System.unique_integer([:positive])}")
+    File.write!(file, "NVIDIA GeForce RTX 4060")
+    System.put_env("VISION_DEVICE_FILE", file)
+
+    on_exit(fn ->
+      System.delete_env("VISION_DEVICE_FILE")
+      File.rm(file)
+    end)
+
     {:ok, _, html} = live(conn, "/")
     assert html =~ "Describing on: NVIDIA GeForce RTX 4060."
     assert html =~ "Getting photos ready"

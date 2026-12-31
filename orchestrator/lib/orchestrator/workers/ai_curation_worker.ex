@@ -18,7 +18,9 @@ defmodule Orchestrator.Workers.AiCurationWorker do
     3. POST the image to `/api/v1/curate` with a 5-minute receive timeout.
     4. On success, save the description and broadcast
        `{:curation_complete, ref, metadata, basename}` on `"photo_updates"`.
-    5. On failure, record it in `Orchestrator.ErrorLog` and let Oban retry.
+    5. If the service or the model isn't running, wait for it without using
+       up a try.
+    6. On any other failure, record it in `Orchestrator.ErrorLog` and let Oban retry.
        After the last attempt the photo is marked `"failed"` and
        `{:curation_failed, ref, basename, reason}` is broadcast. It keeps its
        rating and stays in the gallery, where it can be retried.
@@ -33,6 +35,7 @@ defmodule Orchestrator.Workers.AiCurationWorker do
   ## Return values (visible to Oban)
 
     * `:ok` — success or skipped
+    * `{:snooze, seconds}` — the service isn't running; look again soon
     * `{:error, reason}` — surfaced to Oban so it can retry
   """
 
@@ -42,7 +45,7 @@ defmodule Orchestrator.Workers.AiCurationWorker do
 
   require Logger
 
-  alias Orchestrator.{ErrorLog, Ingest, Photos}
+  alias Orchestrator.{AiWorker, ErrorLog, Ingest, Photos}
 
   @worker_name "AiCurationWorker"
 
@@ -137,10 +140,19 @@ defmodule Orchestrator.Workers.AiCurationWorker do
       file: {File.read!(photo.file_path), filename: basename, content_type: "image/jpeg"}
     ]
 
-    case Req.post(Orchestrator.AiWorker.url("/api/v1/curate"),
-           form_multipart: form_fields,
-           receive_timeout: 300_000
-         ) do
+    response =
+      Req.post(AiWorker.url("/api/v1/curate"),
+        form_multipart: form_fields,
+        receive_timeout: 300_000
+      )
+
+    if AiWorker.down?(response),
+      do: AiWorker.wait("a photo to describe"),
+      else: save_description(response, photo, ref, basename, job)
+  end
+
+  defp save_description(response, photo, ref, basename, job) do
+    case response do
       {:ok, %Req.Response{status: 200, body: metadata}} ->
         {:ok, described} = Photos.describe_photo(photo.id, metadata)
 

@@ -227,7 +227,7 @@ defmodule OrchestratorWeb.CuratorLive do
   end
 
   # Set by the desktop app where it chooses between the GPU and the CPU.
-  defp vision_device, do: System.get_env("VISION_DEVICE")
+  defp vision_device, do: Orchestrator.ProblemReport.vision_device()
 
   attr :label, :string, required: true
   attr :step, :atom, required: true
@@ -454,6 +454,11 @@ defmodule OrchestratorWeb.CuratorLive do
                 </p>
               </div>
 
+              <p :if={@progress.waiting} class="mt-4 font-sans text-xs text-[#a3324f]">
+                Part of Fineshyt stopped, so your photos are waiting for it. They'll carry on
+                once it's back. If that takes more than a few minutes, close Fineshyt and open it
+                again.
+              </p>
               <p :if={@progress.last_error} class="mt-4 font-sans text-xs text-[#a3324f]">
                 Trying again after a problem: {@progress.last_error}
               </p>
