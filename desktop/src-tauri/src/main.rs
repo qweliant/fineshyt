@@ -1100,7 +1100,7 @@ fn release_env(
     let uploads_dir = uploads_dir.to_string_lossy().into_owned();
     let database_path = database_path.to_string_lossy().into_owned();
 
-    Ok(vec![
+    let mut env = vec![
         ("DATABASE_PATH", database_path),
         ("SECRET_KEY_BASE", secret.to_string()),
         ("PHX_HOST", "localhost".to_string()),
@@ -1114,7 +1114,18 @@ fn release_env(
         // clash with another node named `orchestrator`.
         ("RELEASE_DISTRIBUTION", "none".to_string()),
         ("STATIC_UPLOADS_DIR", uploads_dir),
-    ])
+        // For "Report a problem" in the running app.
+        ("FINESHYT_VERSION", version()),
+    ];
+    if let Some(dir) = log_path(app, "orchestrator").as_deref().and_then(Path::parent) {
+        env.push(("FINESHYT_LOG_DIR", dir.to_string_lossy().into_owned()));
+    }
+    Ok(env)
+}
+
+fn version() -> String {
+    let build = option_env!("GITHUB_REF_NAME").unwrap_or("local build");
+    format!("{} ({build})", env!("CARGO_PKG_VERSION"))
 }
 
 fn run_migrate(
@@ -1322,9 +1333,8 @@ fn emit_failure(app: &AppHandle, title: &str, help: &str, detail: &str) {
     let home = app.path().home_dir().ok();
     let detail = redact_home(detail.trim(), home.as_deref());
     let mut report = format!(
-        "Fineshyt error report\n\n{title}\n{detail}\n\nVersion: {} ({})\nSystem: {} {}\n",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("GITHUB_REF_NAME").unwrap_or("local build"),
+        "Fineshyt error report\n\n{title}\n{detail}\n\nVersion: {}\nSystem: {} {}\n",
+        version(),
         std::env::consts::OS,
         std::env::consts::ARCH,
     );
