@@ -20,7 +20,8 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
 
     Logger.info("Starting local ingest from #{dir_path} (sample: #{inspect(sample)})...")
 
-    with {:ok, file_paths} <- scan_directory(dir_path) do
+    # Expand so a hand-typed `~/Pictures` works.
+    with {:ok, file_paths} <- scan_directory(Path.expand(dir_path)) do
       total_found = length(file_paths)
 
       sampled =
@@ -29,12 +30,16 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
           _ -> file_paths
         end
 
-      stems = Enum.map(sampled, fn p -> Path.rootname(Path.basename(p)) end)
+      # Use Photos.normalize_stem/1 on both sides so an incoming
+      # `IMG_001 copy.NEF` collides with an already-ingested `IMG_001.jpg`
+      # (Finder-copy dedup at ingest time; see also `mix fineshyt.detect_dup_copies`
+      # for cleaning up history that already slipped through).
+      stems = Enum.map(sampled, &Orchestrator.Photos.normalize_stem/1)
       already_done = Orchestrator.Photos.existing_stems(stems)
 
       new_paths =
         Enum.reject(sampled, fn path ->
-          MapSet.member?(already_done, Path.rootname(Path.basename(path)))
+          MapSet.member?(already_done, Orchestrator.Photos.normalize_stem(path))
         end)
 
       skipped = length(sampled) - length(new_paths)
@@ -49,9 +54,9 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
 
         %{
           "file_path" => file_path,
-          "ref"       => ref,
-          "source"    => "local",
-          "project"   => project
+          "ref" => ref,
+          "source" => "local",
+          "project" => project
         }
         |> Orchestrator.Workers.ConversionWorker.new()
         |> Oban.insert()

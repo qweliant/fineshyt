@@ -7,6 +7,13 @@ defmodule Orchestrator.Application do
 
   @impl true
   def start(_type, _args) do
+    Orchestrator.Uploads.ensure_dir!()
+
+    # The SQLite file's parent dir (e.g. ~/Library/Application Support/Fineshyt)
+    # may not exist yet on a fresh install. ecto_sqlite3 creates the db file
+    # but not intermediate dirs, so make them before the Repo starts.
+    ensure_db_dir()
+
     children = [
       OrchestratorWeb.Telemetry,
       Orchestrator.Repo,
@@ -27,6 +34,19 @@ defmodule Orchestrator.Application do
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Orchestrator.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  # Ensure the parent directory of the configured SQLite database exists.
+  # ecto_sqlite3 creates the db file itself but not intermediate dirs, which
+  # matters for the prod default under a per-user data dir.
+  defp ensure_db_dir do
+    case Application.get_env(:orchestrator, Orchestrator.Repo)[:database] do
+      path when is_binary(path) and path != "" ->
+        File.mkdir_p!(Path.dirname(Path.expand(path)))
+
+      _ ->
+        :ok
+    end
   end
 
   # Tell Phoenix to update the endpoint configuration

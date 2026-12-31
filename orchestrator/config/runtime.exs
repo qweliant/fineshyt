@@ -23,29 +23,54 @@ end
 # AI worker base URL. Read by Orchestrator.AiWorker.url/1. In docker
 # compose, the orchestrator container reaches the ai_worker container
 # via the compose-network DNS name. In native dev both run on the host.
-config :orchestrator, :ai_worker_url,
-  System.get_env("AI_WORKER_URL", "http://127.0.0.1:8000")
+config :orchestrator, :ai_worker_url, System.get_env("AI_WORKER_URL", "http://127.0.0.1:8000")
+
+# XMP sidecar behavior. Read by Orchestrator.Sidecars.mode/0.
+#   "off"        — read and write both disabled
+#   "read"       — read existing sidecars to seed metadata on ingest
+#                  (default; safe — never modifies user files)
+#   "read-write" — read on ingest AND write Fineshyt's metadata back
+#                  as XMP after curation completes
+config :orchestrator, :sidecar_mode, System.get_env("FINESHYT_SIDECAR_MODE", "read")
+
+# Where converted JPEGs live on disk; read and served by Orchestrator.Uploads.
+# When unset, defaults to the release's priv/static/uploads, which is fine for
+# native dev but not for packaged builds, whose release dir is read-only. The
+# Tauri shell points this at the per-user app-data dir.
+config :orchestrator, :uploads_dir, System.get_env("STATIC_UPLOADS_DIR")
 
 config :orchestrator, OrchestratorWeb.Endpoint,
   http: [port: String.to_integer(System.get_env("PORT", "4000"))]
 
 if config_env() == :prod do
-  database_url =
-    System.get_env("DATABASE_URL") ||
-      raise """
-      environment variable DATABASE_URL is missing.
-      For example: ecto://USER:PASS@HOST/DATABASE
-      """
+  # SQLite database file. DATABASE_PATH wins (set by the Makefile c2 target,
+  # the Tauri shell, and docker compose). Otherwise default to a writable
+  # per-user data dir so a packaged double-click build has somewhere to live
+  # without any env wiring. The parent dir is created on boot in
+  # Orchestrator.Application before the Repo starts.
+  default_db_path =
+    case :os.type() do
+      {:unix, :darwin} ->
+        Path.join([
+          System.user_home!(),
+          "Library",
+          "Application Support",
+          "Fineshyt",
+          "fineshyt.db"
+        ])
 
-  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+      _ ->
+        data_home =
+          System.get_env("XDG_DATA_HOME") || Path.join(System.user_home!(), ".local/share")
+
+        Path.join([data_home, "fineshyt", "fineshyt.db"])
+    end
 
   config :orchestrator, Orchestrator.Repo,
-    # ssl: true,
-    url: database_url,
-    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
-    # For machines with several cores, consider starting multiple pools of `pool_size`
-    # pool_count: 4,
-    socket_options: maybe_ipv6
+    database: System.get_env("DATABASE_PATH") || default_db_path,
+    journal_mode: :wal,
+    busy_timeout: 5_000,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "5")
 
   # The secret key base is used to sign/encrypt cookies and other secrets.
   # A default value is used in config/dev.exs and config/test.exs but you
@@ -68,15 +93,15 @@ if config_env() == :prod do
 
   config :orchestrator, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
+  # All interfaces (IPv4 + IPv6) by default, which Docker's port publishing needs. The
+  # desktop shell sets 127.0.0.1 so the library isn't exposed to the LAN and
+  # Windows / macOS don't raise a firewall prompt on first launch.
+  {:ok, bind_ip} =
+    System.get_env("PHX_BIND_IP", "::") |> String.to_charlist() |> :inet.parse_address()
+
   config :orchestrator, OrchestratorWeb.Endpoint,
     url: [host: host, port: url_port, scheme: url_scheme],
-    http: [
-      # Enable IPv6 and bind on all interfaces.
-      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
-      # See the documentation on https://hexdocs.pm/bandit/Bandit.html#t:options/0
-      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
-      ip: {0, 0, 0, 0, 0, 0, 0, 0}
-    ],
+    http: [ip: bind_ip],
     secret_key_base: secret_key_base
 
   # ## SSL Support

@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fineshyt</title>
+<style>
+  :root {
+    --bg: #fcfbf9;
+    --ink: #111111;
+    --muted: #7a7a7a;
+    --faint: #a8a8a8;
+    --line: #e5e5e5;
+    --accent: #b94900;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Source Serif 4", Georgia, serif;
+    -webkit-font-smoothing: antialiased;
+    height: 100%;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: safe center;
+    text-align: center;
+    padding: 32px;
+  }
+  h1 {
+    font-family: "Inter", system-ui, sans-serif;
+    font-weight: 900;
+    font-size: clamp(2.5rem, 7vw, 5rem);
+    letter-spacing: -0.02em;
+    line-height: 0.95;
+    margin: 0 0 24px;
+  }
+  .micro {
+    font-family: "Inter", system-ui, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.4em;
+    font-size: 10px;
+    color: var(--muted);
+    margin: 0 0 48px;
+  }
+  .phase-label {
+    font-family: "Inter", system-ui, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.24em;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink);
+    margin: 0 0 10px;
+  }
+  .phase-detail {
+    font-style: italic;
+    color: var(--muted);
+    font-size: 1.05rem;
+    margin: 0 0 28px;
+    max-width: 36em;
+    line-height: 1.5;
+  }
+  .meta {
+    font-family: "JetBrains Mono", "Menlo", monospace;
+    font-size: 0.78rem;
+    color: var(--faint);
+    margin: 0 0 24px;
+    letter-spacing: 0.02em;
+  }
+  .spinner {
+    width: 8px;
+    height: 8px;
+    background: var(--ink);
+    border-radius: 50%;
+    margin: 0 auto;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.3; transform: scale(0.85); }
+    50%      { opacity: 1;   transform: scale(1); }
+  }
+  .failure { display: none; width: 100%; max-width: 640px; text-align: left; }
+  .failure h2 {
+    font-family: "Inter", system-ui, sans-serif;
+    font-size: 1.75rem;
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+    margin: 0 0 12px;
+  }
+  .failure p { font-size: 1.05rem; line-height: 1.6; margin: 0 0 16px; white-space: pre-wrap; user-select: text; overflow-wrap: anywhere; }
+  .failure .summary { color: var(--muted); font-size: 0.95rem; }
+  .failure .actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 28px 0; }
+  .failure button {
+    font: 600 0.9rem "Inter", system-ui, sans-serif;
+    padding: 12px 20px;
+    border: 1px solid var(--ink);
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .failure button.primary { background: var(--ink); color: var(--bg); }
+  .failure button:focus-visible, .failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .failure summary { cursor: pointer; font: 500 0.9rem "Inter", system-ui, sans-serif; color: var(--muted); }
+  .failure textarea {
+    width: 100%;
+    height: 240px;
+    margin-top: 12px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    background: #f5f3ef;
+    color: var(--ink);
+    font: 0.78rem/1.5 "JetBrains Mono", Menlo, Consolas, monospace;
+    resize: vertical;
+  }
+  body.failed .splash { display: none; }
+  body.failed .failure { display: block; }
+  .tips {
+    margin: 40px auto 0;
+    max-width: 36em;
+    font-family: "Source Serif 4", Georgia, serif;
+    font-size: 0.95rem;
+    color: var(--muted);
+    line-height: 1.6;
+    text-align: left;
+    border-top: 1px solid var(--line);
+    padding-top: 20px;
+    display: none;
+  }
+  .tips.visible { display: block; }
+  .tips strong { color: var(--ink); font-weight: 600; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+  <span class="micro">fineshyt · archival system</span>
+  <div class="splash">
+  <h1>FINE.<br/>SHYT.</h1>
+
+  <p id="phase-label" class="phase-label">Booting</p>
+  <p id="phase-detail" class="phase-detail">Resolving services…</p>
+  <p id="meta" class="meta">elapsed 00:00</p>
+  <div id="spinner" class="spinner"></div>
+
+  <div id="tips" class="tips">
+    <p><strong>While you wait —</strong> on a first launch, Fineshyt downloads a
+    vision-language model (~6 GB) that runs entirely on your machine. Nothing
+    is sent to a cloud service. Subsequent launches take about 30 seconds.</p>
+  </div>
+  </div>
+
+  <section class="failure" role="alert">
+    <h2 id="failure-title"></h2>
+    <p id="failure-help"></p>
+    <p id="failure-summary" class="summary"></p>
+    <div class="actions">
+      <button id="copy-report" class="primary">Copy error report</button>
+      <button id="open-logs">Open logs folder</button>
+    </div>
+    <details id="failure-details">
+      <summary>Technical details</summary>
+      <textarea id="failure-report" readonly aria-label="Error report"></textarea>
+    </details>
+  </section>
+
+  <script type="module">
+    const PHOENIX_URL = "http://localhost:4000/";
+    const POLL_INTERVAL_MS = 1000;
+    const TIPS_DELAY_MS = 30_000;   // show "what's happening" tip after 30s
+    const startTime = Date.now();
+
+    const $label = document.getElementById("phase-label");
+    const $detail = document.getElementById("phase-detail");
+    const $meta = document.getElementById("meta");
+    const $tips = document.getElementById("tips");
+
+    function fmtElapsed(ms) {
+      const sec = Math.floor(ms / 1000);
+      const m = String(Math.floor(sec / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${m}:${s}`;
+    }
+
+    let tickHandle = null;
+    function tick() {
+      $meta.textContent = `elapsed ${fmtElapsed(Date.now() - startTime)}`;
+      if (Date.now() - startTime > TIPS_DELAY_MS) {
+        $tips.classList.add("visible");
+      }
+    }
+    tickHandle = setInterval(tick, 1000);
+
+    function setPhase(label, detail) {
+      if (label) $label.textContent = label;
+      if (detail !== undefined) $detail.textContent = detail || "";
+    }
+
+    function showFailure({ title, help, summary, report }) {
+      clearInterval(tickHandle);
+      document.getElementById("failure-title").textContent = title;
+      document.getElementById("failure-help").textContent = help;
+      document.getElementById("failure-summary").textContent = summary;
+      document.getElementById("failure-report").value = report;
+      document.body.classList.add("failed");
+    }
+
+    document.getElementById("copy-report").addEventListener("click", (e) => {
+      // Not navigator.clipboard: it isn't available on every platform's
+      // webview origin. Copying a selection is, but it has to be visible.
+      const $report = document.getElementById("failure-report");
+      document.getElementById("failure-details").open = true;
+      $report.focus();
+      $report.select();
+      e.target.textContent = document.execCommand("copy") ? "Copied" : "Press Ctrl/Cmd+C to copy";
+    });
+
+    document.getElementById("open-logs").addEventListener("click", (e) => {
+      window.__TAURI__.core.invoke("open_logs").catch((err) => {
+        console.warn("open_logs failed:", err);
+        e.target.textContent = "Couldn't open the folder";
+      });
+    });
+
+    // Phoenix poll — once it answers on :4000, navigate. window.location.href
+    // is bulletproof in WKWebView where Rust-side navigates have been flaky.
+    // Only called once Rust reports `ready`: polling from the start would
+    // navigate to any unrelated server that happens to be on :4000.
+    async function pollAndNavigate() {
+      while (true) {
+        try {
+          await fetch(PHOENIX_URL, { mode: "no-cors", cache: "no-store" });
+          window.location.href = PHOENIX_URL;
+          return;
+        } catch (_) {
+          await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+        }
+      }
+    }
+
+    async function setupTauriListeners() {
+      // Wait for Tauri's JS API to be injected. On cold launches the script
+      // runs before the bridge is ready.
+      const start = Date.now();
+      while (!window.__TAURI__ && Date.now() - start < 3000) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!window.__TAURI__?.event?.listen) return pollAndNavigate();
+      const { listen } = window.__TAURI__.event;
+
+      // Register live listeners FIRST so we don't miss anything that fires
+      // between now and the get_startup_state() call.
+      await listen("startup-phase", (e) => {
+        const payload = e.payload || {};
+        setPhase(payload.label, payload.detail);
+      });
+
+      await listen("services-failed", (e) => {
+        showFailure(e.payload);
+      });
+
+      // Events are fire-and-forget, so any emitted before the listeners above
+      // were registered are lost. Polling the persisted state covers those,
+      // and is how we learn that Phoenix is up.
+      const invoke = window.__TAURI__.core.invoke;
+      while (true) {
+        try {
+          const state = await invoke("get_startup_state");
+          if (state.failure) return showFailure(state.failure);
+          if (state.ready) return pollAndNavigate();
+          if (state.phase_label) setPhase(state.phase_label, state.phase_detail);
+        } catch (err) {
+          console.warn("get_startup_state failed:", err);
+        }
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+      }
+    }
+
+    setupTauriListeners();
+  </script>
+</body>
+</html>
