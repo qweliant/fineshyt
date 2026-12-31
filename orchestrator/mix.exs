@@ -118,9 +118,8 @@ defmodule Orchestrator.MixProject do
       {:dns_cluster, "~> 0.2.0"},
       {:bandit, "~> 1.5"},
       {:oban, "~> 2.20.3"},
-      # Not in releases yet: it links a system libraw that the apps don't
-      # bundle, and a missing library would stop a release from booting.
-      {:libraw, "~> 0.3.2", only: [:dev, :test]},
+      # 0.3.3 is the first version with LibRaw built in, and the first for Windows.
+      {:libraw, "~> 0.3.3"},
       {:igniter, "~> 0.6", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       # Burrito wraps the Mix release into a self-extracting Zig binary
