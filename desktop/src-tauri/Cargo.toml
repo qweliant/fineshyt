@@ -1,6 +1,6 @@
 [package]
 name = "fineshyt-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "Fineshyt desktop shell — Tauri 2.x webview wrapping the Phoenix LiveView UI"
 authors = ["Qwelian D. Tanner"]
 edition = "2021"
