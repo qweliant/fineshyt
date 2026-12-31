@@ -227,7 +227,7 @@ defmodule OrchestratorWeb.CuratorLive do
   end
 
   # Set by the desktop app where it chooses between the GPU and the CPU.
-  defp vision_device, do: Orchestrator.ProblemReport.vision_device()
+  defp vision_device, do: Orchestrator.Hardware.device()
 
   attr :label, :string, required: true
   attr :step, :atom, required: true
@@ -450,7 +450,10 @@ defmodule OrchestratorWeb.CuratorLive do
                   <span :if={average}>
                     About {duration(average * undescribed)} of describing left.
                   </span>
-                  <span :if={vision_device()}>Describing on: {vision_device()}.</span>
+                  <span :if={vision_device()}>
+                    Describing on: {vision_device()}.
+                    <.link navigate={~p"/settings"} class="underline">Change</.link>
+                  </span>
                 </p>
               </div>
 

@@ -22,6 +22,7 @@ defmodule OrchestratorWeb.Router do
     live "/projects", ProjectsLive
     live "/review", ReviewLive
     live "/logs", LogsLive
+    live "/settings", SettingsLive
     live "/report", ReportLive
   end
 

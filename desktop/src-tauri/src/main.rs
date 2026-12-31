@@ -87,6 +87,11 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const CRASH_MEMORY: Duration = Duration::from_secs(30 * 60);
 const MAX_SERVER_CRASHES: usize = 3;
 
+/// Written by the app's Settings page, read here.
+const SETTINGS_FILE: &str = "settings.json";
+/// Written here, read by the app.
+const HARDWARE_FILE: &str = "hardware.json";
+
 /// Path of the release binary INSIDE a bundled `.app` (relative to
 /// `Resources/`). The whole release tree (~46 MB) ships under `phoenix/`
 /// via `tauri.conf.json`'s `bundle.resources` glob. Built by `make
@@ -133,8 +138,10 @@ struct OrchestratorChild(Mutex<Option<Child>>);
 struct LlamaServerChild(Mutex<Option<Child>>);
 /// What llama-server was last started on.
 struct LlamaDevice(Mutex<Device>);
-/// What llama-server said about this computer's GPUs.
-struct GpuList(Mutex<String>);
+/// This computer's GPUs, or why we couldn't tell.
+struct GpuList(Mutex<Result<Vec<Card>, String>>);
+/// The choices the services were last started with.
+struct CurrentSettings(Mutex<Settings>);
 struct AiWorkerChild(Mutex<Option<Child>>);
 
 /// Set when the app is closing, so nothing gets started after `shutdown`.
@@ -195,7 +202,8 @@ fn main() {
         .manage(OrchestratorChild(Mutex::new(None)))
         .manage(LlamaServerChild(Mutex::new(None)))
         .manage(LlamaDevice(Mutex::new(Device::Default)))
-        .manage(GpuList(Mutex::new(String::new())))
+        .manage(GpuList(Mutex::new(Ok(vec![]))))
+        .manage(CurrentSettings(Mutex::new(Settings::default())))
         .manage(AiWorkerChild(Mutex::new(None)))
         .manage(Closing(AtomicBool::new(false)))
         .manage(InstanceLock(Mutex::new(None)))
@@ -248,6 +256,10 @@ fn run_startup_pipeline(app: &AppHandle) {
             return;
         }
     };
+
+    if let Some(settings) = read_settings(app) {
+        *app.state::<CurrentSettings>().0.lock().unwrap() = settings;
+    }
 
     let first_run_ai = is_first_launch_ai_worker();
     let first_run_llama = is_first_launch_llama(app);
@@ -442,6 +454,10 @@ fn watch_services(app: &AppHandle, repo: &Path, ports: Ports, env: &[(&'static s
 
     while !app.state::<Closing>().0.load(Ordering::SeqCst) {
         std::thread::sleep(WATCH_INTERVAL);
+        if apply_new_settings(app, repo, ports) {
+            // A new choice gets a fresh chance.
+            crashes[2] = Crashes::default();
+        }
         for ((name, slot), crashes) in services.iter().zip(&mut crashes) {
             let restart_now = match check_alive(slot, name) {
                 Ok(()) => continue,
@@ -487,6 +503,35 @@ fn watch_services(app: &AppHandle, repo: &Path, ports: Ports, env: &[(&'static s
             }
         }
     }
+}
+
+/// Restart what a change on the Settings page affects. True if there was one.
+fn apply_new_settings(app: &AppHandle, repo: &Path, ports: Ports) -> bool {
+    let current = app.state::<CurrentSettings>();
+    let Some(new) = read_settings(app) else { return false };
+    let old = std::mem::replace(&mut *current.0.lock().unwrap(), new.clone());
+    if new == old {
+        return false;
+    }
+    eprintln!("[fineshyt-desktop] settings changed: {new:?}");
+    let llama = app.state::<LlamaServerChild>();
+    let ai_worker = app.state::<AiWorkerChild>();
+    let stop = |slot: &Mutex<Option<Child>>| {
+        let child = slot.lock().unwrap().take();
+        child.map(kill_tree);
+    };
+    // Anything that fails to start here is picked up as a crash.
+    stop(&llama.0);
+    let mut results = vec![];
+    if new.effort != old.effort {
+        stop(&ai_worker.0);
+        results.push(spawn_ai_worker(app, repo, ports).map(|c| keep_child(app, &ai_worker.0, c)));
+    }
+    results.push(start_llama_server(app, repo, ports.llama, pick_device(app)));
+    for e in results.into_iter().filter_map(Result::err) {
+        eprintln!("[fineshyt-desktop] {e}");
+    }
+    true
 }
 
 /// One service's recent crashes, and when it may next be restarted.
@@ -653,11 +698,12 @@ fn quiet_command(program: &Path) -> Command {
 /// `quiet_command` for the AI services, which can keep every core busy for
 /// hours: whatever else the person is doing goes first. Their own child
 /// processes inherit this.
-fn background_command(program: &Path) -> Command {
+fn background_command(program: &Path, effort: Effort) -> Command {
     #[allow(unused_mut)]
     let mut cmd = quiet_command(program);
+    let _ = effort;
     #[cfg(target_os = "windows")]
-    {
+    if effort != Effort::Full {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -667,12 +713,63 @@ fn background_command(program: &Path) -> Command {
     cmd
 }
 
-/// How many threads an AI service may use for a share of the computer, given
-/// as a divisor: 2 is half. Most PCs count each core twice, so half is
-/// already every real core.
-fn threads(divisor: usize) -> usize {
-    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (all / divisor).max(1)
+/// Choices from the app's Settings page, which writes them to a file.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// `auto`, `cpu`, or the name of a graphics card.
+    run_on: String,
+    effort: Effort,
+    /// Only there so that saving the same choices again is a change.
+    saved_at: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { run_on: "auto".into(), effort: Effort::Balanced, saved_at: 0 }
+    }
+}
+
+/// How much of the processor the AI services may take.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Effort {
+    Light,
+    Balanced,
+    Full,
+}
+
+impl Effort {
+    /// Threads for the vision model, given how many the computer has. Most PCs
+    /// count each core twice, so half is already every real core.
+    fn llama_threads(self, all: usize) -> usize {
+        match self {
+            Effort::Light => all / 4,
+            Effort::Balanced => (all / 2).saturating_sub(2),
+            Effort::Full => all / 2,
+        }
+        .max(2)
+    }
+
+    /// Threads for PyTorch, which works on two photos at once.
+    fn torch_threads(self, all: usize) -> usize {
+        match self {
+            Effort::Light => 1,
+            Effort::Balanced => all / 8,
+            Effort::Full => all / 4,
+        }
+        .max(1)
+    }
+}
+
+fn all_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// None if there's no file yet, or it can't be read.
+fn read_settings(app: &AppHandle) -> Option<Settings> {
+    let text = std::fs::read(shared_file(app, SETTINGS_FILE).ok()?).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
 /// Service logs. Dev inherits the terminal; an installed app has none, so
@@ -817,10 +914,11 @@ fn spawn_ai_worker(app: &AppHandle, repo: &Path, ports: Ports) -> Result<Child, 
 
     let (uploads_dir, _db_path) = data_paths(app, repo)?;
 
-    let mut cmd = background_command(&launcher);
+    let effort = app.state::<CurrentSettings>().0.lock().unwrap().effort;
+    let mut cmd = background_command(&launcher, effort);
     // For PyTorch, which otherwise takes every core for each of the two photos
     // it works on, on top of what the vision model uses.
-    cmd.env("OMP_NUM_THREADS", threads(8).to_string());
+    cmd.env("OMP_NUM_THREADS", effort.torch_threads(all_threads()).to_string());
     cmd.env("AI_WORKER_HOST", AI_WORKER_HOST);
     cmd.env("AI_WORKER_PORT", ports.ai_worker.to_string());
     cmd.env("STATIC_UPLOADS_DIR", &uploads_dir);
@@ -878,9 +976,10 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16, device: &Device) 
         msg.to_string()
     })?;
 
-    let mut cmd = background_command(&llama_bin);
+    let effort = app.state::<CurrentSettings>().0.lock().unwrap().effort;
+    let mut cmd = background_command(&llama_bin, effort);
     cmd.current_dir(spawn_cwd(repo, &llama_bin));
-    configure_llama(&mut cmd, port, device);
+    configure_llama(&mut cmd, port, device, effort);
     cmd.env("LLAMA_CACHE", &cache_dir);
     attach_logs(app, &mut cmd, "llama-server");
 
@@ -891,7 +990,7 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16, device: &Device) 
 /// Arguments for `llama-server`. They must be valid for the pinned build we
 /// bundle (`LLAMA_VERSION`), not just for a newer Homebrew one: an unknown
 /// flag makes it exit with code 1 before it does anything.
-fn configure_llama(cmd: &mut Command, port: u16, device: &Device) {
+fn configure_llama(cmd: &mut Command, port: u16, device: &Device, effort: Effort) {
     cmd.args(["-hf", LLAMA_MODEL_HF, "--host", LLAMA_HOST, "-c", "8192", "--port"]);
     cmd.arg(port.to_string());
     // Jinja off. The pinned build has no `--no-jinja` (it's off by default
@@ -915,8 +1014,7 @@ fn configure_llama(cmd: &mut Command, port: u16, device: &Device) {
         Device::Gpu(gpu) => gpu.layers < ALL_LAYERS,
     };
     if cpu_helps {
-        // Two short of every real core, to leave the computer usable.
-        cmd.args(["-t", &threads(2).saturating_sub(2).max(2).to_string()]);
+        cmd.args(["-t", &effort.llama_threads(all_threads()).to_string()]);
     }
 }
 
@@ -959,16 +1057,25 @@ fn pick_device(app: &AppHandle) -> Device {
     if !cfg!(target_os = "windows") {
         return Device::Default;
     }
-    let list = find_llama_server(app)
+    let cards = find_llama_server(app)
         .ok_or_else(|| "llama-server not found".to_string())
-        .and_then(|bin| list_devices(&bin));
-    let device = match &list {
-        Ok(list) => best_gpu(list).map_or(Device::Cpu, Device::Gpu),
-        Err(_) => Device::Cpu,
-    };
-    eprintln!("[fineshyt-desktop] startup: vision model device: {device:?}, from {list:?}");
-    *app.state::<GpuList>().0.lock().unwrap() = list.unwrap_or_else(|e| format!("Check failed: {e}"));
+        .and_then(|bin| list_devices(&bin))
+        .map(|list| parse_cards(&list));
+    let run_on = app.state::<CurrentSettings>().0.lock().unwrap().run_on.clone();
+    let device = choose_device(&run_on, cards.as_deref().unwrap_or_default());
+    eprintln!("[fineshyt-desktop] vision model device: {device:?}, from {cards:?}");
+    *app.state::<GpuList>().0.lock().unwrap() = cards;
     device
+}
+
+/// `run_on` is what the person asked for; see `Settings`.
+fn choose_device(run_on: &str, cards: &[Card]) -> Device {
+    let gpu = match run_on {
+        "cpu" => None,
+        // A card that's gone, like an unplugged external one, means automatic.
+        name => cards.iter().find(|c| c.name == name).map_or_else(|| best_gpu(cards), Card::gpu),
+    };
+    gpu.map_or(Device::Cpu, Device::Gpu)
 }
 
 /// Output of `llama-server --list-devices`. A bad graphics driver can hang or
@@ -996,37 +1103,57 @@ fn list_devices(llama_bin: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The GPU with the most free memory, if it can at least hold the image half
-/// of the model. That half is most of the work: on a laptop CPU, 35 of the 50
-/// seconds a photo takes. The CPU can run the rest. Lines look like
-/// `  Vulkan0: NVIDIA GeForce RTX 4060 (8188 MiB, 7401 MiB free)`.
-fn best_gpu(list: &str) -> Option<Gpu> {
-    // Estimates for LLAMA_MODEL_HF at `-c 8192`; revisit when it changes.
-    // Always on the GPU: the image half (1430 MiB) and working memory.
-    const FIXED_MIB: u32 = 2300;
-    // 4.4 GiB of weights over 28 layers and the output, plus their context.
-    const LAYER_MIB: u32 = 170;
+/// A graphics card, and its memory in MiB.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct Card {
+    #[serde(skip)]
+    id: String,
+    name: String,
+    total: u32,
+    free: u32,
+    /// Built into the processor. These report ordinary memory as theirs and
+    /// are no faster than the processor at this.
+    integrated: bool,
+}
 
-    list.lines()
-        .filter_map(|line| {
-            let (id, rest) = line.trim().split_once(": ")?;
-            let (name, memory) = rest.rsplit_once(" (")?;
-            let free: u32 =
-                memory.split_once(", ")?.1.strip_suffix(" MiB free)")?.parse().ok()?;
-            // Integrated GPUs ("Intel(R) Iris(R) Xe Graphics", "AMD Radeon(TM)
-            // Graphics") report ordinary RAM as theirs and are no faster than
-            // the CPU at this. Intel's Arc cards match too, which costs them
-            // speed but nothing else.
-            if !id.starts_with("Vulkan") || name.ends_with("Graphics") {
-                return None;
-            }
-            Some((free, id, name))
+impl Card {
+    /// How to use this card, if it can at least hold the image half of the
+    /// model. That half is most of the work: on a laptop CPU, 35 of the 50
+    /// seconds a photo takes. The CPU can run the rest.
+    fn gpu(&self) -> Option<Gpu> {
+        // Estimates for LLAMA_MODEL_HF at `-c 8192`; revisit when it changes.
+        // Always on the GPU: the image half (1430 MiB) and working memory.
+        const FIXED_MIB: u32 = 2300;
+        // 4.4 GiB of weights over 28 layers and the output, plus their context.
+        const LAYER_MIB: u32 = 170;
+        let layers = (self.free.checked_sub(FIXED_MIB)? / LAYER_MIB).min(ALL_LAYERS);
+        Some(Gpu { id: self.id.clone(), name: self.name.clone(), layers })
+    }
+}
+
+/// Lines look like `  Vulkan0: NVIDIA GeForce RTX 4060 (8188 MiB, 7401 MiB free)`.
+fn parse_cards(list: &str) -> Vec<Card> {
+    let parse = |line: &str| {
+        let (id, rest) = line.trim().split_once(": ")?;
+        let (name, memory) = rest.rsplit_once(" (")?;
+        let (total, free) = memory.strip_suffix(" MiB free)")?.split_once(" MiB, ")?;
+        id.starts_with("Vulkan").then_some(())?;
+        Some(Card {
+            id: id.into(),
+            name: name.into(),
+            total: total.parse().ok()?,
+            free: free.parse().ok()?,
+            // "Intel(R) Iris(R) Xe Graphics", "AMD Radeon(TM) Graphics".
+            // Intel's Arc cards match too, but can be picked in Settings.
+            integrated: name.ends_with("Graphics"),
         })
-        .max_by_key(|(free, ..)| *free)
-        .and_then(|(free, id, name)| {
-            let layers = (free.checked_sub(FIXED_MIB)? / LAYER_MIB).min(ALL_LAYERS);
-            Some(Gpu { id: id.into(), name: name.into(), layers })
-        })
+    };
+    list.lines().filter_map(parse).collect()
+}
+
+/// The real graphics card with the most free memory, if it fits.
+fn best_gpu(cards: &[Card]) -> Option<Gpu> {
+    cards.iter().filter(|c| !c.integrated).max_by_key(|c| c.free)?.gpu()
 }
 
 fn start_llama_server(
@@ -1037,20 +1164,45 @@ fn start_llama_server(
 ) -> Result<(), String> {
     let child = spawn_llama_server(app, repo, port, &device)?;
     keep_child(app, &app.state::<LlamaServerChild>().0, child);
-    // For the running app: the first line is for the import screen, and can
-    // change to the CPU. The rest says why, for "Report a problem".
-    if let Ok(path) = vision_device_file(app) {
-        let found = app.state::<GpuList>().0.lock().unwrap().clone();
-        let _ = std::fs::write(path, format!("{}\n{found}", device.label().unwrap_or_default()));
-    }
+    write_hardware(app, &device);
     *app.state::<LlamaDevice>().0.lock().unwrap() = device;
     Ok(())
 }
 
-fn vision_device_file(app: &AppHandle) -> Result<PathBuf, String> {
+/// Tell the running app what we found and what's in use, for its Settings and
+/// Import pages and "Report a problem".
+fn write_hardware(app: &AppHandle, device: &Device) {
+    let cards = app.state::<GpuList>().0.lock().unwrap().clone();
+    let run_on = app.state::<CurrentSettings>().0.lock().unwrap().run_on.clone();
+    let list: Vec<_> = cards
+        .iter()
+        .flatten()
+        .map(|card| {
+            let mut json = serde_json::json!(card);
+            json["layers"] = serde_json::json!(card.gpu().map(|g| g.layers));
+            json
+        })
+        .collect();
+    let gave_up = *device == Device::Cpu
+        && choose_device(&run_on, cards.as_deref().unwrap_or_default()) != Device::Cpu;
+    let json = serde_json::json!({
+        "device": device.label(),
+        "choosable": *device != Device::Default,
+        "cards": list,
+        "all_layers": ALL_LAYERS,
+        "error": cards.err(),
+        "gave_up_on_card": gave_up,
+    });
+    if let Ok(path) = shared_file(app, HARDWARE_FILE) {
+        let _ = std::fs::write(path, json.to_string());
+    }
+}
+
+/// A file the shell and the running app use to talk to each other.
+fn shared_file(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
-        .map(|d| d.join("vision-device"))
+        .map(|d| d.join(name))
         .map_err(|e| format!("couldn't resolve app_data_dir: {e}"))
 }
 
@@ -1308,7 +1460,8 @@ fn release_env(
         ("STATIC_UPLOADS_DIR", uploads_dir),
         // For "Report a problem" in the running app.
         ("FINESHYT_VERSION", version()),
-        ("VISION_DEVICE_FILE", vision_device_file(app)?.to_string_lossy().into_owned()),
+        ("FINESHYT_HARDWARE_FILE", shared_file(app, HARDWARE_FILE)?.to_string_lossy().into_owned()),
+        ("FINESHYT_SETTINGS_FILE", shared_file(app, SETTINGS_FILE)?.to_string_lossy().into_owned()),
     ];
     if let Some(dir) = log_path(app, "orchestrator").as_deref().and_then(Path::parent) {
         env.push(("FINESHYT_LOG_DIR", dir.to_string_lossy().into_owned()));
@@ -1592,6 +1745,21 @@ mod tests {
     static PORTS: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn settings_are_read_and_each_effort_uses_more() {
+        let read = |s: &str| serde_json::from_str::<Settings>(s).ok();
+        let cpu = Settings { run_on: "cpu".into(), effort: Effort::Light, saved_at: 7 };
+        assert_eq!(read(r#"{"run_on":"cpu","effort":"light","saved_at":7}"#), Some(cpu));
+        assert_eq!(read("{}"), Some(Settings::default()));
+        // Caught halfway through being written: keep the current ones.
+        assert_eq!(read(r#"{"run_on":"c"#), None);
+
+        let efforts = [Effort::Light, Effort::Balanced, Effort::Full];
+        assert_eq!(efforts.map(|e| e.llama_threads(16)), [4, 6, 8]);
+        assert_eq!(efforts.map(|e| e.torch_threads(16)), [1, 2, 4]);
+        assert_eq!(efforts.map(|e| e.llama_threads(2)), [2, 2, 2]);
+    }
+
+    #[test]
     fn a_crashing_service_restarts_at_once_then_ever_more_slowly() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
@@ -1668,13 +1836,13 @@ mod tests {
             return;
         }
         let mut cmd = Command::new(&bin);
-        configure_llama(&mut cmd, 1, &Device::Default);
+        configure_llama(&mut cmd, 1, &Device::Default, Effort::Balanced);
         let out = cmd.arg("--version").output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "llama-server rejected our arguments: {stderr}");
 
         let mut cmd = Command::new(&bin);
-        configure_llama(&mut cmd, 1, &Device::Cpu);
+        configure_llama(&mut cmd, 1, &Device::Cpu, Effort::Balanced);
         let out = cmd.arg("--version").output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "llama-server rejected CPU mode: {stderr}");
@@ -1689,10 +1857,10 @@ mod tests {
     #[test]
     fn picks_a_gpu_that_fits_at_least_the_image_half() {
         let list = |lines: &[&str]| format!("Available devices:\n{}\n", lines.join("\n"));
-        let layers = |line: &str| best_gpu(&list(&[line])).map(|g| g.layers);
+        let layers = |line: &str| best_gpu(&parse_cards(&list(&[line]))).map(|g| g.layers);
 
         let nvidia = "  Vulkan0: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB, 7401 MiB free)";
-        let gpu = best_gpu(&list(&[nvidia])).unwrap();
+        let gpu = best_gpu(&parse_cards(&list(&[nvidia]))).unwrap();
         assert_eq!(gpu.id, "Vulkan0");
         assert_eq!(gpu.name, "NVIDIA GeForce RTX 4060 Laptop GPU");
         assert_eq!(gpu.layers, 29);
@@ -1703,22 +1871,33 @@ mod tests {
         assert_eq!(layers("  Vulkan0: Intel(R) Iris(R) Xe Graphics (16000 MiB, 15000 MiB free)"), None);
         assert_eq!(layers("  Metal: Apple M3 (12124 MiB, 12123 MiB free)"), None);
         assert_eq!(layers("garbage: ("), None);
-        assert_eq!(best_gpu(&list(&[])), None);
+        assert_eq!(best_gpu(&parse_cards(&list(&[]))), None);
 
         // A laptop with both: the integrated one has "more", but isn't used.
         let both = list(&[
             "  Vulkan0: AMD Radeon(TM) Graphics (16000 MiB, 15000 MiB free)",
             "  Vulkan1: AMD Radeon RX 7600M XT (8176 MiB, 7900 MiB free)",
         ]);
-        assert_eq!(best_gpu(&both).unwrap().id, "Vulkan1");
+        assert_eq!(best_gpu(&parse_cards(&both)).unwrap().id, "Vulkan1");
 
         // A real 4 GB laptop, with Windows line endings. The CPU helps here.
         let laptop = "Available devices:\r\n  Vulkan0: Intel(R) UHD Graphics (8028 MiB, 7370 MiB free)\r\n  \
                       Vulkan1: NVIDIA GeForce RTX 3050 Ti Laptop GPU (3962 MiB, 3367 MiB free)\r\n";
-        let gpu = best_gpu(laptop).unwrap();
+        let cards = parse_cards(laptop);
+        let gpu = best_gpu(&cards).unwrap();
         assert_eq!((gpu.id.as_str(), gpu.layers), ("Vulkan1", 6));
         let label = Device::Gpu(gpu).label().unwrap();
         assert_eq!(label, "NVIDIA GeForce RTX 3050 Ti Laptop GPU and CPU");
+
+        // What the person picks in Settings wins, if it's there.
+        let id = |run_on: &str| match choose_device(run_on, &cards) {
+            Device::Gpu(gpu) => gpu.id,
+            device => format!("{device:?}"),
+        };
+        assert_eq!(id("auto"), "Vulkan1");
+        assert_eq!(id("cpu"), "Cpu");
+        assert_eq!(id("Intel(R) UHD Graphics"), "Vulkan0");
+        assert_eq!(id("A card that was unplugged"), "Vulkan1");
     }
 
     #[test]
