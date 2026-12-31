@@ -1,8 +1,8 @@
 defmodule Orchestrator.Workers.ConversionWorker do
   @moduledoc """
   Oban worker that hands a single source file (RAW or otherwise) to the
-  Python AI service for conversion to a resized JPEG, then enqueues an
-  `AiCurationWorker` job for the result.
+  Python AI service for conversion to a resized JPEG, then adds the result to
+  the library.
 
   ## Queue and concurrency
 
@@ -12,17 +12,17 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   ## Flow
 
-    1. Read the source bytes locally and upload them (multipart) to
-       `http://127.0.0.1:8000/api/v1/convert` with a 60s timeout (rawpy on a
-       large RAW file can take that long). Uploading bytes rather than a path
-       means the worker container never needs filesystem access to the
-       source — which matters when photos live on a drive Docker can't mount.
-    2. On HTTP 200, enqueue an `AiCurationWorker` job pointing at the
-       returned `jpeg_path`, carrying through `ref`, `source`, and
-       `project`.
+    1. Send the photo's path to `http://127.0.0.1:8000/api/v1/convert` with a
+       60s timeout (rawpy on a large RAW file can take that long). Under
+       Docker the worker may not see the drive the photo is on; it answers
+       404 and gets the bytes uploaded instead. For a RAW whose JPEG preview
+       `Orchestrator.RawPreview` can get, only that preview is uploaded.
+    2. On HTTP 200, hand the JPEG to `Orchestrator.Ingest.add_photo/2`,
+       which puts it in the gallery and queues its embedding and description.
     3. On any non-200, transport error, or exception: detail is logged,
        recorded to `Orchestrator.ErrorLog`, and `{:error, reason}` is
-       returned so Oban will retry up to `max_attempts: 3`.
+       returned so Oban will retry up to `max_attempts: 3`. The last failure
+       is broadcast as `{:conversion_failed, ref, basename, reason}`.
   """
 
   use Oban.Worker,
@@ -31,7 +31,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   require Logger
 
-  alias Orchestrator.ErrorLog
+  alias Orchestrator.{ErrorLog, Ingest, Photos, RawPreview}
 
   @worker_name "ConversionWorker"
 
@@ -57,18 +57,27 @@ defmodule Orchestrator.Workers.ConversionWorker do
     source = Map.get(args, "source", "local")
     project = Map.get(args, "project")
 
+    # A rerun after an interrupted attempt must not import the photo twice.
+    result =
+      if Photos.imported_from?(file_path),
+        do: :ok,
+        else: convert(job, file_path, ref, source, project)
+
+    with {:error, reason} <- result do
+      if job.attempt >= job.max_attempts,
+        do: Photos.broadcast({:conversion_failed, ref, Path.basename(file_path), reason})
+
+      result
+    end
+  end
+
+  defp convert(job, file_path, ref, source, project) do
     Logger.info("Converting #{Path.basename(file_path)}...")
 
-    # Read the source bytes here (the native orchestrator can read any path
-    # the host can, including external drives Docker Desktop can't bind-mount)
-    # and upload them, rather than handing the worker a path it can't resolve.
-    # The basename carries the extension the worker uses to pick its RAW vs
-    # PIL decode path.
-    case File.read(file_path) do
-      {:ok, image_binary} ->
-        upload_and_convert(job, image_binary, file_path, ref, source, project)
+    {response, captured_at} = request_conversion(file_path)
 
-      {:error, posix} ->
+    case response do
+      {:read_error, posix} ->
         Logger.error("Could not read source file #{Path.basename(file_path)}: #{inspect(posix)}")
 
         record_error(job, Path.basename(file_path), "Read failed: #{inspect(posix)}",
@@ -76,21 +85,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
         )
 
         {:error, "read failed: #{inspect(posix)}"}
-    end
-  end
 
-  defp upload_and_convert(job, image_binary, file_path, ref, source, project) do
-    form_fields = [
-      file:
-        {image_binary,
-         filename: Path.basename(file_path), content_type: "application/octet-stream"}
-    ]
-
-    case Req.post(Orchestrator.AiWorker.url("/api/v1/convert"),
-           form_multipart: form_fields,
-           # rawpy on a large RAW file can take up to 60s
-           receive_timeout: 60_000
-         ) do
       {:ok, %Req.Response{status: 200, body: %{"jpeg_path" => jpeg_path} = body}} ->
         Logger.info("Converted #{Path.basename(file_path)} → #{Path.basename(jpeg_path)}")
 
@@ -99,25 +94,26 @@ defmodule Orchestrator.Workers.ConversionWorker do
         # resolve it against ours by basename.
         local_jpeg_path = Orchestrator.Uploads.path(Path.basename(jpeg_path))
 
-        %{
-          "file_path" => local_jpeg_path,
-          # The original RAW/source path travels through the pipeline so
-          # AiCurationWorker can locate the XMP sidecar (which lives next
-          # to the source, not the converted JPEG) and persist it on the
-          # photo row for round-trip writes.
-          "source_path" => file_path,
-          "ref" => ref,
-          "source" => source,
-          "project" => project,
-          "technical_score" => body["technical_score"],
-          "sharpness_score" => body["sharpness_score"],
-          "exposure_score" => body["exposure_score"],
-          "captured_at" => body["captured_at"]
+        attrs = %{
+          file_path: local_jpeg_path,
+          # The original, which is where any XMP sidecar lives.
+          source_path: file_path,
+          source: source,
+          project: project,
+          technical_score: body["technical_score"],
+          sharpness_score: body["sharpness_score"],
+          exposure_score: body["exposure_score"],
+          captured_at: captured_at || body["captured_at"]
         }
-        |> Orchestrator.Workers.AiCurationWorker.new()
-        |> Oban.insert()
 
-        :ok
+        case Ingest.add_photo(attrs, ref) do
+          {:ok, _photo} ->
+            :ok
+
+          {:error, reason} ->
+            record_error(job, Path.basename(file_path), "Save failed: #{inspect(reason)}", [])
+            {:error, "save failed: #{inspect(reason)}"}
+        end
 
       {:ok, %Req.Response{status: status, body: body}} ->
         detail = get_in(body, ["detail"]) || "status #{status}"
@@ -139,6 +135,41 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
         {:error, inspect(reason)}
     end
+  end
+
+  # Returns the response and, for a RAW preview, the date from the RAW.
+  defp request_conversion(file_path) do
+    name = Path.basename(file_path)
+
+    case RawPreview.fetch(file_path) do
+      {:ok, preview} ->
+        file = file_part(preview.jpeg, Path.rootname(name) <> ".jpg")
+        {post(file: file, rotate: "#{preview.rotate}"), preview.captured_at}
+
+      :none ->
+        {post_file(file_path, name), nil}
+    end
+  end
+
+  defp post_file(file_path, name) do
+    with {:ok, %Req.Response{status: 404}} <- post(path: file_path) do
+      case File.read(file_path) do
+        {:ok, data} -> post(file: file_part(data, name))
+        {:error, posix} -> {:read_error, posix}
+      end
+    end
+  end
+
+  # The filename's extension picks the worker's RAW or PIL decode path.
+  defp file_part(data, name),
+    do: {data, filename: name, content_type: "application/octet-stream"}
+
+  defp post(form) do
+    Req.post(Orchestrator.AiWorker.url("/api/v1/convert"),
+      form_multipart: form,
+      # rawpy on a large RAW file can take up to 60s
+      receive_timeout: 60_000
+    )
   end
 
   defp record_error(%Oban.Job{attempt: attempt, max_attempts: max}, basename, reason, opts) do

@@ -195,6 +195,12 @@ defmodule OrchestratorWeb.LogsLive do
           >
             Gallery
           </.link>
+          <.link
+            navigate={~p"/report"}
+            class="border-b border-gray-400 pb-0.5 hover:text-gray-500 hover:border-gray-500 transition-colors"
+          >
+            Report a problem
+          </.link>
         </div>
       </header>
 

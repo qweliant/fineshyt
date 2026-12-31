@@ -9,19 +9,20 @@ defmodule Orchestrator.Photos do
 
   ## Lifecycle vocabulary
 
-    * `"pending"`  — row exists, AI worker has not yet returned
-    * `"complete"` — AI worker succeeded; the photo is in the gallery
-    * `"failed"`   — AI worker exhausted retries; row carries `failure_reason`
+    * `"pending"`  — in the gallery and rateable; description still to come
+    * `"complete"` — described by the AI worker
+    * `"failed"`   — still in the gallery and rateable, but describing it
+      failed; row carries `failure_reason` and can be retried
     * `"rejected"` — soft-deleted via the cull workflow; file still on disk
 
   See `Orchestrator.Photos.Photo` for the schema layout.
 
   ## Function groups
 
-    * **Ingest / lookup** — `create_photo/1`, `create_pending/3`,
-      `create_failed/1`, `delete_failed_if_exists/1`, `retry_failed/1`,
-      `mark_curation_status/2`, `already_processed?/1`,
-      `existing_stems/1`, `existing_basenames/1`, `get_photo!/1`
+    * **Ingest / lookup** — `create_photo/1`, `describe_photo/2`,
+      `mark_undescribed/2`, `fail_pending/1`, `retry_failed/1`,
+      `existing_stems/1`, `get_photo!/1`, `get_by_file_path/1`,
+      `imported_from?/1`
     * **Listing / pagination** — `list_photos/1`, `count_photos/1`,
       `page_size/0`, `list_projects/0`, `list_projects_with_covers/0`,
       `list_approved/0`
@@ -43,6 +44,12 @@ defmodule Orchestrator.Photos do
   # the median of 5★-rated photos (≈71), so matches skew to the top of 4★
   # and most of 5★.
   @match_threshold 70
+
+  # Statuses of photos the user can see, rate and score. Only export insists
+  # on "complete", because it publishes the description.
+  @usable ~w(pending complete failed)
+
+  @not_described "Not described yet."
 
   @doc """
   Preference-score threshold (0–100) at which a photo is considered a MATCH.
@@ -96,7 +103,11 @@ defmodule Orchestrator.Photos do
         `manual_match` override.
       * `:sort` — one of `:newest`, `:preference_desc`, `:preference_asc`,
         `:rating_desc` (default `:newest`)
-      * `:search` — substring matched against `subject` and `artistic_mood`
+      * `:search` — every word must start a word in the description, mood,
+        tags, kind or project, or in the file name
+      * `:kind` — restrict to one `content_type`
+      * `:stars` — `"5"`, `"4"`, `"3"` (that many or more), `"low"` (1–2),
+        `"rated"` or `"unrated"`
       * `:project` — restrict to photos with this project name
 
   ## Returns
@@ -111,13 +122,10 @@ defmodule Orchestrator.Photos do
     page = Keyword.get(opts, :page, 1)
     filter = Keyword.get(opts, :filter, :all)
     sort = Keyword.get(opts, :sort, :newest)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> apply_sort(sort)
     |> paginate(page)
     |> Repo.all()
@@ -143,13 +151,10 @@ defmodule Orchestrator.Photos do
   """
   def count_photos(opts \\ []) do
     filter = Keyword.get(opts, :filter, :all)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> Repo.aggregate(:count)
   end
 
@@ -162,17 +167,14 @@ defmodule Orchestrator.Photos do
   render. The gallery sorts these, slices the page, then loads the 60 full
   rows via `list_by_ids_ordered/1`.
 
-  Accepts the same `:filter`, `:search`, `:project` opts as `list_photos/1`.
+  Accepts the same filtering opts as `list_photos/1`.
   """
   def list_for_vibe_ranking(opts \\ []) do
     filter = Keyword.get(opts, :filter, :all)
-    search = Keyword.get(opts, :search, "")
-    project = Keyword.get(opts, :project, nil)
 
     base_query(filter)
     |> apply_filter(filter)
-    |> apply_project_filter(project)
-    |> apply_search(search)
+    |> narrow(opts)
     |> select([p], {p.id, p.suggested_tags, p.preference_score})
     |> Repo.all()
   end
@@ -214,7 +216,7 @@ defmodule Orchestrator.Photos do
   defp base_query(:rejected), do: from(p in Photo, where: p.curation_status == "rejected")
 
   defp base_query(_),
-    do: from(p in Photo, where: p.curation_status not in ["rejected", "failed", "pending"])
+    do: from(p in Photo, where: p.curation_status in @usable)
 
   defp apply_filter(q, :all), do: q
   defp apply_filter(q, :failed), do: q
@@ -246,6 +248,23 @@ defmodule Orchestrator.Photos do
 
   defp apply_filter(q, _), do: q
 
+  defp narrow(q, opts) do
+    q
+    |> apply_project_filter(opts[:project])
+    |> apply_kind(opts[:kind])
+    |> apply_stars(opts[:stars])
+    |> apply_search(opts[:search] || "")
+  end
+
+  defp apply_kind(q, nil), do: q
+  defp apply_kind(q, kind), do: where(q, [p], p.content_type == ^kind)
+
+  defp apply_stars(q, nil), do: q
+  defp apply_stars(q, "rated"), do: apply_filter(q, :rated)
+  defp apply_stars(q, "unrated"), do: apply_filter(q, :unrated)
+  defp apply_stars(q, "low"), do: where(q, [p], p.user_rating in [1, 2])
+  defp apply_stars(q, n), do: where(q, [p], p.user_rating >= ^String.to_integer(n))
+
   defp apply_project_filter(q, nil), do: q
   defp apply_project_filter(q, ""), do: q
   defp apply_project_filter(q, p), do: where(q, [photo], photo.project == ^p)
@@ -276,11 +295,51 @@ defmodule Orchestrator.Photos do
     )
   end
 
-  defp apply_search(q, ""), do: q
-
+  # Every word has to match, in any order and any field. Matching from the
+  # start of a word keeps "cat" from finding "location".
   defp apply_search(q, search) do
-    term = "%#{search}%"
-    where(q, [p], ilike(p.subject, ^term) or ilike(p.artistic_mood, ^term))
+    search
+    |> String.downcase()
+    |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
+    |> Enum.reduce(q, fn word, q ->
+      starts_word = "% #{singular(word)}%"
+
+      # "7523" should find DSC7523, where the number doesn't start a word.
+      in_name = if word =~ ~r/\d/, do: "%#{word}%", else: starts_word
+
+      where(
+        q,
+        [p],
+        fragment(
+          """
+          replace(replace(replace(replace(
+            ' ' || coalesce(?, '') || ' ' || coalesce(?, '') || ' ' || coalesce(?, '') ||
+            ' ' || coalesce(?, '') || ' ' || coalesce(?, ''),
+            '"', ' '), '-', ' '), '_', ' '), '(', ' ') LIKE ?
+          """,
+          p.subject,
+          p.artistic_mood,
+          p.suggested_tags,
+          p.content_type,
+          p.project,
+          ^starts_word
+        ) or
+          fragment(
+            "replace(replace(replace(coalesce(?, ''), '/', ' '), '-', ' '), '_', ' ') LIKE ?",
+            p.url,
+            ^in_name
+          )
+      )
+    end)
+  end
+
+  # Enough English to let "flowers" find "flower"; the reverse already works.
+  defp singular(word) do
+    cond do
+      String.length(word) < 4 or String.ends_with?(word, "ss") -> word
+      String.ends_with?(word, "ies") -> String.replace_suffix(word, "ies", "")
+      true -> String.replace_suffix(word, "s", "")
+    end
   end
 
   defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at)
@@ -311,7 +370,8 @@ defmodule Orchestrator.Photos do
   — matching by stem only avoids re-converting and re-curating photos
   we've already processed.
 
-  Failed rows are intentionally excluded so retries are possible.
+  Includes photos whose description failed: they are in the library already
+  and are retried in place, so importing them again would duplicate them.
 
   ## Parameters
 
@@ -323,7 +383,7 @@ defmodule Orchestrator.Photos do
   """
   def existing_stems(stems) do
     # SQLite has no regexp_replace/ANY, so derive the stem in Elixir. The
-    # non-failed photo set is small (single-user, ~tens of thousands of
+    # photo set is small (single-user, ~tens of thousands of
     # rows), so pulling file_paths and filtering in memory is fine.
     #
     # We compare against `normalize_stem/1` (extension + copy-suffix strip)
@@ -333,40 +393,9 @@ defmodule Orchestrator.Photos do
     # with the already-ingested `IMG_001.jpg`.
     wanted = MapSet.new(stems)
 
-    Repo.all(
-      from p in Photo,
-        where: p.curation_status not in ["failed"],
-        select: p.file_path
-    )
+    Repo.all(from p in Photo, select: p.file_path)
     |> Enum.map(&normalize_stem/1)
     |> Enum.filter(&MapSet.member?(wanted, &1))
-    |> MapSet.new()
-  end
-
-  @doc """
-  Return the subset of given basenames whose corresponding uploads-dir
-  paths already exist in the DB.
-
-  Used as a second-pass dedupe alongside `existing_stems/1` for local ingest.
-  Failed rows are excluded so retries are possible.
-
-  ## Parameters
-
-    * `basenames` — list of `"foo.jpg"`-style basenames.
-
-  ## Returns
-
-    * `MapSet.t(String.t())` — basenames already on disk and recorded.
-  """
-  def existing_basenames(basenames) do
-    paths = Enum.map(basenames, &Orchestrator.Uploads.path/1)
-
-    Repo.all(
-      from p in Photo,
-        where: p.file_path in ^paths and p.curation_status not in ["failed"],
-        select: p.file_path
-    )
-    |> Enum.map(&Path.basename/1)
     |> MapSet.new()
   end
 
@@ -467,8 +496,7 @@ defmodule Orchestrator.Photos do
   This is the training set for the preference model: the
   `PreferenceTrainWorker` ships these to the AI worker's
   `/api/v1/preference/train` endpoint, which fits a Ridge regression on
-  `{embedding → rating}`. Only "complete" photos are included — rejected
-  and failed rows are excluded from the signal.
+  `{embedding → rating}`. Rejected photos are excluded from the signal.
 
   ## Returns
 
@@ -481,7 +509,7 @@ defmodule Orchestrator.Photos do
       from p in Photo,
         where:
           not is_nil(p.user_rating) and not is_nil(p.clip_embedding) and
-            p.curation_status == "complete",
+            p.curation_status in @usable,
         select: {p.id, p.clip_embedding, p.user_rating}
     )
   end
@@ -509,7 +537,7 @@ defmodule Orchestrator.Photos do
     Repo.all(
       from p in Photo,
         where:
-          not is_nil(p.clip_embedding) and p.curation_status == "complete" and
+          not is_nil(p.clip_embedding) and p.curation_status in @usable and
             (is_nil(p.preference_model_version) or p.preference_model_version < ^current_version),
         select: {p.id, p.clip_embedding},
         limit: ^limit
@@ -551,38 +579,38 @@ defmodule Orchestrator.Photos do
 
   ## Returns
 
-    * `[integer]` — every "complete" photo id with `clip_embedding IS NULL`.
+    * `[integer]` — every usable photo id with `clip_embedding IS NULL`.
   """
   def list_photos_needing_embedding do
     Repo.all(
       from p in Photo,
-        where: is_nil(p.clip_embedding) and p.curation_status == "complete",
+        where: is_nil(p.clip_embedding) and p.curation_status in @usable,
         select: p.id,
         order_by: [asc: p.id]
     )
   end
 
   @doc """
-  Return `{id, file_path}` for every "complete" photo missing quality scores.
+  Return `{id, file_path}` for every usable photo missing quality scores.
   Used by the quality backfill task.
   """
   def list_photos_needing_quality_scores do
     Repo.all(
       from p in Photo,
-        where: is_nil(p.technical_score) and p.curation_status == "complete",
+        where: is_nil(p.technical_score) and p.curation_status in @usable,
         select: {p.id, p.file_path},
         order_by: [asc: p.id]
     )
   end
 
   @doc """
-  Return `{id, file_path}` for every "complete" photo that still has
+  Return `{id, file_path}` for every usable photo that still has
   `captured_at IS NULL`. Used by the EXIF backfill task.
   """
   def list_photos_needing_captured_at do
     Repo.all(
       from p in Photo,
-        where: is_nil(p.captured_at) and p.curation_status == "complete",
+        where: is_nil(p.captured_at) and p.curation_status in @usable,
         select: {p.id, p.file_path},
         order_by: [asc: p.id]
     )
@@ -591,7 +619,7 @@ defmodule Orchestrator.Photos do
   # ── Burst detection ────────────────────────────────────────────────────────
 
   @doc """
-  Return every "complete" photo that has a CLIP embedding, suitable for
+  Return every usable photo that has a CLIP embedding, suitable for
   burst detection. Result shape matches the Python worker's expected input.
 
   Photos already grouped as filename copies (`dup_group IS NOT NULL`) are
@@ -609,7 +637,7 @@ defmodule Orchestrator.Photos do
     Repo.all(
       from p in Photo,
         where:
-          not is_nil(p.clip_embedding) and p.curation_status == "complete" and
+          not is_nil(p.clip_embedding) and p.curation_status in @usable and
             is_nil(p.dup_group),
         select: {p.id, p.clip_embedding, p.sharpness_score, p.captured_at}
     )
@@ -658,7 +686,7 @@ defmodule Orchestrator.Photos do
     photos =
       Repo.all(
         from p in Photo,
-          where: not is_nil(p.burst_group) and p.curation_status == "complete",
+          where: not is_nil(p.burst_group) and p.curation_status in @usable,
           order_by: [asc: p.burst_group, desc: p.sharpness_score]
       )
 
@@ -773,7 +801,7 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Scan every "complete" photo, group by `normalize_stem/1`, **filter each
+  Scan every usable photo, group by `normalize_stem/1`, **filter each
   group by CLIP cosine similarity to the keeper** (threshold 0.95), and
   assign a shared `dup_group` integer to every group with ≥ 2 surviving
   members. Groups with a single surviving member — or where the keeper
@@ -804,7 +832,7 @@ defmodule Orchestrator.Photos do
     photos =
       Repo.all(
         from p in Photo,
-          where: p.curation_status == "complete",
+          where: p.curation_status in @usable,
           select: {p.id, p.file_path, p.user_rating, p.inserted_at, p.clip_embedding}
       )
 
@@ -882,7 +910,7 @@ defmodule Orchestrator.Photos do
     photos =
       Repo.all(
         from p in Photo,
-          where: not is_nil(p.dup_group) and p.curation_status == "complete"
+          where: not is_nil(p.dup_group) and p.curation_status in @usable
       )
 
     photos
@@ -984,13 +1012,24 @@ defmodule Orchestrator.Photos do
       Orchestrator.Photos.reject_photo(42)
   """
   def reject_photo(id) do
-    get_photo!(id)
-    |> Photo.changeset(%{curation_status: "rejected"})
+    photo = get_photo!(id)
+
+    photo
+    |> Photo.changeset(%{
+      curation_status: "rejected",
+      failure_reason: rejected_reason(photo)
+    })
     |> Repo.update()
   end
 
+  # A rejected photo keeps a reason only if it was never described, which is
+  # how `restore_photo/1` knows to offer a retry instead of calling it done.
+  defp rejected_reason(%Photo{curation_status: "pending"}), do: @not_described
+  defp rejected_reason(%Photo{failure_reason: reason}), do: reason
+
   @doc """
-  Restore a soft-rejected photo back to `"complete"` status.
+  Restore a soft-rejected photo: `"complete"`, or `"failed"` (retryable) if it
+  was rejected before it got a description.
 
   Only works when the file is still on disk — i.e. the photo was rejected
   via `reject_photo/1`, not via `delete_photo/1` or `empty_trash/0`.
@@ -1022,7 +1061,9 @@ defmodule Orchestrator.Photos do
 
       true ->
         photo
-        |> Photo.changeset(%{curation_status: "complete"})
+        |> Photo.changeset(%{
+          curation_status: if(photo.failure_reason, do: "failed", else: "complete")
+        })
         |> Repo.update()
     end
   end
@@ -1127,6 +1168,12 @@ defmodule Orchestrator.Photos do
       # => {:ok, 3}
   """
   def bulk_reject(ids) when is_list(ids) do
+    # See rejected_reason/1.
+    Repo.update_all(
+      from(p in Photo, where: p.id in ^ids and p.curation_status == "pending"),
+      set: [failure_reason: @not_described]
+    )
+
     {n, _} =
       Repo.update_all(
         from(p in Photo, where: p.id in ^ids),
@@ -1140,7 +1187,7 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Fetch the cull queue — photos successfully curated by the AI worker but
+  Fetch the cull queue — photos in the library but
   not yet rated or rejected by the user.
 
   Returned oldest first (FIFO) so the queue drains predictably as the user
@@ -1164,7 +1211,7 @@ defmodule Orchestrator.Photos do
 
     Repo.all(
       from p in Photo,
-        where: p.curation_status == "complete" and is_nil(p.user_rating),
+        where: p.curation_status in @usable and is_nil(p.user_rating),
         order_by: [desc_nulls_last: p.preference_score, desc: p.inserted_at],
         limit: ^limit
     )
@@ -1195,14 +1242,14 @@ defmodule Orchestrator.Photos do
 
     Repo.all(
       from p in Photo,
-        where: p.curation_status == "complete" and not is_nil(p.user_rating),
+        where: p.curation_status in @usable and not is_nil(p.user_rating),
         order_by: [asc: p.user_rating, desc: p.inserted_at],
         limit: ^limit
     )
   end
 
   @doc """
-  Count photos awaiting cull (`"complete"` and unrated).
+  Count photos awaiting cull (usable and unrated).
 
   Cheap aggregate used by UI badges in the navigation header and the
   loupe view's mode tabs.
@@ -1218,13 +1265,13 @@ defmodule Orchestrator.Photos do
   """
   def count_pending_cull do
     Repo.aggregate(
-      from(p in Photo, where: p.curation_status == "complete" and is_nil(p.user_rating)),
+      from(p in Photo, where: p.curation_status in @usable and is_nil(p.user_rating)),
       :count
     )
   end
 
   @doc """
-  Count rated photos in the `"complete"` lane.
+  Count rated photos that aren't rejected.
 
   Used by the loupe view's "Rate" tab badge.
 
@@ -1234,7 +1281,7 @@ defmodule Orchestrator.Photos do
   """
   def count_rated do
     Repo.aggregate(
-      from(p in Photo, where: p.curation_status == "complete" and not is_nil(p.user_rating)),
+      from(p in Photo, where: p.curation_status in @usable and not is_nil(p.user_rating)),
       :count
     )
   end
@@ -1253,152 +1300,82 @@ defmodule Orchestrator.Photos do
     Repo.aggregate(from(p in Photo, where: p.curation_status == "rejected"), :count)
   end
 
+  @doc "Tell every open page about a change to the library."
+  def broadcast(message),
+    do: Phoenix.PubSub.broadcast(Orchestrator.PubSub, "photo_updates", message)
+
+  @doc "The photo stored at `file_path`, or `nil`."
+  def get_by_file_path(file_path), do: Repo.get_by(Photo, file_path: file_path)
+
+  @doc "Whether this original has been imported, so a rerun doesn't repeat it."
+  def imported_from?(source_path),
+    do: Repo.exists?(from p in Photo, where: p.source_path == ^source_path)
+
   @doc """
-  Insert a `"pending"` placeholder row before the AI worker runs.
+  Store the AI worker's description of a photo.
 
-  The batch ingest path calls this so reruns can skip files that are
-  already mid-flight or completed. Uses `on_conflict: :nothing` against
-  `file_path` so re-issuing the same file is a safe no-op.
-
-  ## Parameters
-
-    * `file_path` — absolute path on disk.
-    * `basename` — basename used to build the public `/uploads/...` URL.
-    * `source` — `"local"`.
-
-  ## Returns
-
-    * `{:ok, %Photo{}}` — newly inserted row.
-    * `{:ok, %Photo{}}` with the existing row when conflict short-circuits.
-    * `{:error, %Ecto.Changeset{}}` on validation failure.
+  Rereads the row first: describing takes long enough that the user may have
+  rated, tagged or rejected the photo meanwhile. Their tags are kept, and a
+  rejected photo stays rejected.
   """
-  def create_pending(file_path, basename, source) do
-    %Photo{}
-    |> Photo.changeset(%{
-      file_path: file_path,
-      url: "/uploads/#{basename}",
-      source: source,
-      curation_status: "pending"
-    })
-    |> Repo.insert(on_conflict: :nothing, conflict_target: [:file_path])
+  def describe_photo(id, metadata) do
+    photo = get_photo!(id)
+
+    attrs = %{
+      subject: metadata["subject"],
+      artistic_mood: metadata["artistic_mood"],
+      lighting_critique: metadata["lighting_critique"],
+      content_type: metadata["content_type"],
+      suggested_tags: Enum.uniq((metadata["suggested_tags"] || []) ++ photo.suggested_tags),
+      failure_reason: nil
+    }
+
+    attrs =
+      if photo.curation_status == "rejected",
+        do: attrs,
+        else: Map.put(attrs, :curation_status, "complete")
+
+    photo |> Photo.changeset(attrs) |> Repo.update()
   end
 
-  @doc """
-  Update the `curation_status` field on a single photo.
-
-  Used by workers to advance the lifecycle (`pending` → `complete`,
-  `complete` → `failed`, etc.) without touching any other field.
-
-  ## Parameters
-
-    * `id` — photo primary key.
-    * `status` — one of `"pending"`, `"complete"`, `"failed"`, `"rejected"`.
-
-  ## Returns
-
-    * `{:ok, %Photo{}}` | `{:error, %Ecto.Changeset{}}`
-  """
-  def mark_curation_status(id, status) do
-    get_photo!(id)
-    |> Photo.changeset(%{curation_status: status})
-    |> Repo.update()
+  @doc "Record that describing a photo failed for good. The photo stays usable."
+  def mark_undescribed(id, reason) do
+    from(p in Photo, where: p.id == ^id and p.curation_status == "pending")
+    |> set_failed(reason)
   end
 
-  @doc """
-  Check whether a file path has already been completed or rejected.
-
-  Used by the batch ingest path to skip files that need no further work.
-  Failed and pending rows are *not* counted as processed so they can be
-  retried.
-
-  ## Parameters
-
-    * `file_path` — absolute path on disk.
-
-  ## Returns
-
-    * `boolean()`
-  """
-  def already_processed?(file_path) do
-    Repo.exists?(
-      from p in Photo,
-        where: p.file_path == ^file_path and p.curation_status in ["complete", "rejected"]
-    )
+  @doc "Mark every photo still waiting for a description as failed, e.g. on Stop."
+  def fail_pending(reason) do
+    from(p in Photo, where: p.curation_status == "pending") |> set_failed(reason)
   end
 
-  @doc """
-  Persist a permanently-failed curation row so the user can see and retry it.
-
-  Called by the AI curation worker after Oban exhausts all retry attempts.
-  Upserts on `file_path` so a re-failure on the same file overwrites the
-  prior `failure_reason` rather than spawning duplicate rows.
-
-  ## Parameters
-
-    * `attrs` — map containing at minimum `:file_path` and `:failure_reason`.
-
-  ## Returns
-
-    * `{:ok, %Photo{}}` | `{:error, %Ecto.Changeset{}}`
-  """
-  def create_failed(attrs) do
-    %Photo{}
-    |> Photo.changeset(Map.put(attrs, :curation_status, "failed"))
-    |> Repo.insert(
-      on_conflict: [
+  defp set_failed(query, reason) do
+    {count, _} =
+      Repo.update_all(query,
         set: [
-          failure_reason: attrs[:failure_reason] || attrs["failure_reason"],
           curation_status: "failed",
-          updated_at: DateTime.utc_now()
+          failure_reason: reason,
+          updated_at: NaiveDateTime.utc_now(:second)
         ]
-      ],
-      conflict_target: [:file_path]
-    )
+      )
+
+    count
   end
 
   @doc """
-  Delete any prior `"failed"` row for the given path.
-
-  Called by the AI curation worker right before a successful insert so a
-  retried photo doesn't leave a stale failure tombstone next to its
-  successful sibling.
-
-  ## Parameters
-
-    * `file_path` — absolute path on disk.
-
-  ## Returns
-
-    * `{n_deleted, nil}` — Ecto's `delete_all/2` shape.
-  """
-  def delete_failed_if_exists(file_path) do
-    Repo.delete_all(
-      from p in Photo, where: p.file_path == ^file_path and p.curation_status == "failed"
-    )
-  end
-
-  @doc """
-  Delete a failed photo row and return its attrs so the caller can re-queue.
-
-  Used by the gallery's "retry" buttons (single + batch). Returning the
-  attrs in a single tuple lets the caller enqueue an Oban job without
-  needing to read the row a second time.
-
-  ## Parameters
-
-    * `id` — photo primary key (must be a `"failed"` row).
-
-  ## Returns
-
-    * `{:ok, %{file_path: String.t(), source: String.t(), project: String.t() | nil}}`
-    * `{:error, :not_found}` — row already gone (e.g. retried from another tab)
-    * `{:error, Ecto.Changeset.t()}` — delete failed
+  Put a photo whose description failed back in the waiting state, in place, so
+  its rating, tags and project survive. Use `Orchestrator.Ingest.retry/1` to
+  also queue the work.
   """
   def retry_failed(id) do
-    with %Photo{} = photo <- Repo.get(Photo, id) || {:error, :not_found},
-         {:ok, _} <- Repo.delete(photo) do
-      {:ok,
-       %{file_path: photo.file_path, source: photo.source || "local", project: photo.project}}
+    case Repo.get(Photo, id) do
+      %Photo{curation_status: "failed"} = photo ->
+        photo
+        |> Photo.changeset(%{curation_status: "pending", failure_reason: nil})
+        |> Repo.update()
+
+      _ ->
+        {:error, :not_found}
     end
   end
 
@@ -1423,7 +1400,7 @@ defmodule Orchestrator.Photos do
         from p in Photo,
           where:
             not is_nil(p.project) and p.project != "" and
-              p.curation_status not in ["rejected", "failed"],
+              p.curation_status in @usable,
           group_by: p.project,
           select: {p.project, count(p.id)},
           order_by: p.project
@@ -1433,7 +1410,7 @@ defmodule Orchestrator.Photos do
       cover =
         Repo.one(
           from p in Photo,
-            where: p.project == ^name and not is_nil(p.url) and p.curation_status == "complete",
+            where: p.project == ^name and not is_nil(p.url) and p.curation_status in @usable,
             order_by: [desc_nulls_last: p.preference_score, desc: p.inserted_at],
             limit: 1,
             select: p.url

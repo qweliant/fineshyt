@@ -3,7 +3,7 @@
 from typing import BinaryIO
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 RAW_EXTS = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2",
@@ -17,7 +17,7 @@ except ImportError:
     _RAWPY_AVAILABLE = False
 
 
-def open_as_pil(fp: BinaryIO, ext: str) -> Image.Image:
+def open_as_pil(fp: BinaryIO, ext: str, rotate: int | None = None) -> Image.Image:
     """Open any supported image (RAW or PIL-native) and return an RGB `PIL.Image`.
 
     Takes a binary file-like object plus its extension (e.g. ".nef") rather
@@ -32,7 +32,10 @@ def open_as_pil(fp: BinaryIO, ext: str) -> Image.Image:
         with rawpy.imread(fp) as raw:
             rgb = raw.postprocess(use_camera_wb=True, output_bps=8)
         return Image.fromarray(np.asarray(rgb))
-    return Image.open(fp).convert("RGB")
+    img = Image.open(fp)
+    # Saving drops the orientation tag, so turn the pixels upright here.
+    img = ImageOps.exif_transpose(img) if rotate is None else img.rotate(rotate, expand=True)
+    return img.convert("RGB")
 
 
 def is_rawpy_available() -> bool:

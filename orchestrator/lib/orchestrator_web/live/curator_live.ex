@@ -1,26 +1,14 @@
 defmodule OrchestratorWeb.CuratorLive do
   use OrchestratorWeb, :live_view
 
-  import Ecto.Query
+  import Ecto.Query, only: [from: 2]
 
-  alias Orchestrator.FolderPicker
-  alias Orchestrator.Repo
+  alias Orchestrator.{FolderPicker, ImportStatus, Photos, Repo}
   alias Orchestrator.Workers.LocalBatchImportWorker
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     if connected?(socket), do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
-
-    # Recover state if we reconnect mid-ingest — count both queues
-    pending =
-      Repo.aggregate(
-        from(j in Oban.Job,
-          where:
-            j.queue in ["ai_jobs", "conversion"] and
-              j.state in ["available", "executing", "retryable"]
-        ),
-        :count
-      )
 
     # Backfill log from photos curated in the last 30 minutes
     cutoff = DateTime.utc_now() |> DateTime.add(-30 * 60, :second)
@@ -49,17 +37,20 @@ defmodule OrchestratorWeb.CuratorLive do
 
     socket =
       socket
-      |> assign(:status, if(pending > 0, do: :ingesting, else: :idle))
+      |> assign(:status, :idle)
+      |> assign(:tick, nil)
       |> assign(:dir_path, "")
       |> assign(:can_browse, FolderPicker.available?())
       |> assign(:suggested_paths, FolderPicker.suggestions())
       |> assign(:sample, 50)
       |> assign(:project, "")
-      |> assign(:import_queued, pending)
-      |> assign(:import_processed, 0)
-      |> assign(:import_failed_count, 0)
+      |> assign(:total, 0)
+      |> assign(:unreadable, 0)
+      |> assign(:more, 0)
+      |> assign(:undescribed, 0)
       |> assign(:import_error, nil)
       |> assign(:activity_log, activity_log)
+      |> refresh()
 
     {:ok, socket}
   end
@@ -102,16 +93,19 @@ defmodule OrchestratorWeb.CuratorLive do
     end
 
     {:noreply,
-     assign(socket,
-       status: if(dir_path != "", do: :ingesting, else: :idle),
+     socket
+     |> assign(
+       status: :idle,
        dir_path: dir_path,
        project: project,
        import_error: nil,
-       import_queued: 0,
-       import_processed: 0,
-       import_failed_count: 0,
+       total: 0,
+       unreadable: 0,
+       more: 0,
+       undescribed: 0,
        activity_log: []
-     )}
+     )
+     |> refresh()}
   end
 
   @impl Phoenix.LiveView
@@ -127,12 +121,7 @@ defmodule OrchestratorWeb.CuratorLive do
 
     Process.send_after(self(), :stop_sweep, 250)
 
-    {:noreply,
-     assign(socket,
-       status: :idle,
-       import_queued: 0,
-       import_processed: 0
-     )}
+    {:noreply, socket |> assign(status: :idle, total: 0) |> cancel_tick()}
   end
 
   @impl Phoenix.LiveView
@@ -141,16 +130,17 @@ defmodule OrchestratorWeb.CuratorLive do
   end
 
   @impl Phoenix.LiveView
-  def handle_info({:import_started, count}, socket) do
-    {:noreply, assign(socket, status: :ingesting, import_queued: count, import_processed: 0)}
+  def handle_info(:tick, socket), do: {:noreply, refresh(socket)}
+
+  # `more` is how many new photos the folder has beyond the ones picked.
+  def handle_info({:import_started, count, more}, socket) do
+    {:noreply, socket |> assign(status: :ingesting, total: count, more: more) |> refresh()}
   end
 
-  @impl Phoenix.LiveView
   def handle_info({:import_failed, reason}, socket) do
-    {:noreply, assign(socket, status: :idle, import_error: reason)}
+    {:noreply, socket |> assign(status: :idle, import_error: reason) |> cancel_tick()}
   end
 
-  @impl Phoenix.LiveView
   def handle_info({:curation_complete, _ref, metadata, basename}, socket) do
     entry = %{
       filename: basename,
@@ -158,53 +148,21 @@ defmodule OrchestratorWeb.CuratorLive do
       content_type: metadata["content_type"] || "—"
     }
 
-    log = [entry | socket.assigns.activity_log] |> Enum.take(100)
-    processed = socket.assigns.import_processed + 1
-    done = processed >= socket.assigns.import_queued and socket.assigns.import_queued > 0
-
-    {:noreply,
-     socket
-     |> assign(:activity_log, log)
-     |> assign(:import_processed, processed)
-     |> assign(:status, if(done, do: :done, else: :ingesting))}
+    {:noreply, socket |> log(entry) |> refresh()}
   end
 
-  @impl Phoenix.LiveView
+  def handle_info({:conversion_failed, _ref, basename, reason}, socket) do
+    {:noreply, socket |> update(:unreadable, &(&1 + 1)) |> log_failure(basename, reason)}
+  end
+
   def handle_info({:curation_failed, _ref, basename, reason}, socket) do
-    processed = socket.assigns.import_processed + 1
-    failed_count = socket.assigns.import_failed_count + 1
-    done = processed >= socket.assigns.import_queued and socket.assigns.import_queued > 0
-
-    entry = %{
-      filename: basename || "unknown",
-      subject: reason || "curation failed",
-      content_type: "—",
-      status: :failed
-    }
-
-    log = [entry | socket.assigns.activity_log] |> Enum.take(100)
-
-    {:noreply,
-     socket
-     |> assign(:activity_log, log)
-     |> assign(:import_processed, processed)
-     |> assign(:import_failed_count, failed_count)
-     |> assign(:status, if(done, do: :done, else: :ingesting))}
-  end
-
-  @impl Phoenix.LiveView
-  def handle_info({:curation_skipped, _ref, _basename}, socket) do
-    processed = socket.assigns.import_processed + 1
-    done = processed >= socket.assigns.import_queued and socket.assigns.import_queued > 0
-
-    {:noreply,
-     socket
-     |> assign(:import_processed, processed)
-     |> assign(:status, if(done, do: :done, else: :ingesting))}
+    {:noreply, socket |> update(:undescribed, &(&1 + 1)) |> log_failure(basename, reason)}
   end
 
   def handle_info(:stop_sweep, socket) do
     Oban.cancel_all_jobs(from(j in Oban.Job, where: j.queue in ["ai_jobs", "conversion"]))
+    # Their jobs are gone, so offer a retry instead of "describing…" forever.
+    Photos.fail_pending("The import was stopped before this photo was described.")
 
     Oban.resume_queue(queue: :conversion)
     Oban.resume_queue(queue: :ai_jobs)
@@ -214,234 +172,331 @@ defmodule OrchestratorWeb.CuratorLive do
 
   def handle_info(_unhandled, socket), do: {:noreply, socket}
 
+  # ── progress ──────────────────────────────────────────────────────────────
+
+  # The job table decides whether an import is running, so progress survives a
+  # reload and nothing that fails quietly can leave it running forever.
+  defp refresh(socket) do
+    progress = ImportStatus.snapshot()
+    active? = ImportStatus.active?(progress)
+
+    status =
+      cond do
+        active? -> :ingesting
+        socket.assigns.status == :ingesting -> :done
+        true -> socket.assigns.status
+      end
+
+    # After a reload the original total is gone; count what's left instead.
+    total = max(socket.assigns.total, progress.left.convert + progress.left.describe)
+
+    socket = socket |> cancel_tick() |> assign(progress: progress, status: status, total: total)
+
+    if active? and connected?(socket),
+      do: assign(socket, :tick, Process.send_after(self(), :tick, 1_000)),
+      else: socket
+  end
+
+  defp cancel_tick(socket) do
+    if socket.assigns.tick, do: Process.cancel_timer(socket.assigns.tick)
+    assign(socket, :tick, nil)
+  end
+
+  defp log(socket, entry),
+    do: update(socket, :activity_log, &Enum.take([entry | &1], 100))
+
+  defp log_failure(socket, basename, reason) do
+    socket
+    |> log(%{
+      filename: basename || "unknown",
+      subject: reason || "failed",
+      content_type: "—",
+      status: :failed
+    })
+    |> refresh()
+  end
+
+  @doc false
+  def duration(nil), do: nil
+  def duration(ms) when ms < 10_000, do: "#{Float.round(ms / 1000, 1)}s"
+  def duration(ms) when ms < 60_000, do: "#{round(ms / 1000)}s"
+
+  def duration(ms) do
+    minutes = round(ms / 60_000)
+    if minutes < 60, do: "#{minutes} min", else: "#{div(minutes, 60)}h #{rem(minutes, 60)}m"
+  end
+
+  # Set by the desktop app where it chooses between the GPU and the CPU.
+  defp vision_device, do: System.get_env("VISION_DEVICE")
+
+  attr :label, :string, required: true
+  attr :step, :atom, required: true
+  attr :total, :integer, required: true
+  attr :left, :integer, required: true
+  attr :progress, :map, required: true
+  attr :color, :string, required: true
+
+  defp step(assigns) do
+    left = min(assigns.left, assigns.total)
+
+    assigns =
+      assign(assigns,
+        finished: assigns.total - left,
+        percent: if(assigns.total > 0, do: 100 * (assigns.total - left) / assigns.total, else: 0),
+        average: duration(assigns.progress.average_ms[assigns.step]),
+        running: Enum.filter(assigns.progress.running, &(&1.step == assigns.step))
+      )
+
+    ~H"""
+    <div>
+      <div class="flex items-baseline justify-between gap-4 font-sans text-sm">
+        <span class="font-medium">{@label}</span>
+        <span class="tabular-nums text-ink-soft">
+          {@finished} of {@total}
+          <span :if={@average}>· about {@average} each</span>
+        </span>
+      </div>
+      <div class="mt-2 h-3 overflow-hidden rounded-full bg-white">
+        <div
+          class={["h-full rounded-full transition-[width] duration-500", @color]}
+          style={"width: #{@percent}%"}
+        >
+        </div>
+      </div>
+      <p :for={job <- @running} class="mt-1.5 truncate font-sans text-xs text-ink-soft">
+        {job.file} · {duration(job.seconds * 1000)}
+        <span :if={job.attempt > 1}>· try {job.attempt} of {job.max_attempts}</span>
+      </p>
+    </div>
+    """
+  end
+
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <div class="min-h-screen bg-[#fcfbf9] text-[#111111] font-serif selection:bg-[#111111] selection:text-[#fcfbf9]">
-      <%!-- Header bar --%>
-      <div class="border-b border-gray-200 px-8 py-4 flex items-center justify-between">
-        <div>
-          <span class="font-sans text-xs uppercase tracking-[0.4em] text-gray-400">fineshyt</span>
-          <span class="font-sans text-xs text-gray-200 ml-3">·</span>
-          <span class="font-sans text-xs uppercase tracking-widest text-gray-300 ml-3">
-            archival system
-          </span>
-        </div>
-        <div class="flex items-center gap-6">
-          <.link
-            navigate={~p"/projects"}
-            class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-800 transition-colors border-b border-gray-300 hover:border-gray-800 pb-0.5"
-          >
-            Projects
-          </.link>
-          <.link
-            navigate={~p"/review"}
-            class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-800 transition-colors border-b border-gray-300 hover:border-gray-800 pb-0.5"
-          >
-            Review
-          </.link>
-          <.link
-            navigate={~p"/gallery"}
-            class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-800 transition-colors border-b border-gray-300 hover:border-gray-800 pb-0.5"
-          >
-            Gallery →
-          </.link>
-        </div>
-      </div>
+    <div class="min-h-screen bg-paper font-serif text-ink selection:bg-kitty">
+      <Layouts.site_header active={:import} flash={@flash} />
 
-      <div class="max-w-4xl mx-auto px-8 py-16">
-        <%!-- Title --%>
-        <div class="mb-16">
-          <h1 class="text-[clamp(3rem,8vw,6rem)] font-black tracking-tight leading-none text-[#111111]">
-            FINESHYT.
-          </h1>
-          <p class="mt-4 font-serif italic text-gray-400 text-lg">
-            An algorithmic study of composition, light, and medium. Fine shyt if you will.
-          </p>
-        </div>
+      <div class="mx-auto max-w-3xl px-6 py-14 md:px-8">
+        <h1 class="text-5xl font-black tracking-tight">Import photos</h1>
+        <p class="mt-3 font-sans text-base text-ink-soft">
+          Pick a folder. Fineshyt works on copies and leaves your originals where they are.
+        </p>
 
-        <%!-- Main ingest form --%>
-        <form phx-submit="ingest" class="mb-10">
-          <%!-- Path input --%>
-          <div class="mb-2">
-            <label class="font-sans text-[10px] uppercase tracking-[0.35em] text-gray-400 block mb-3">
-              Directory
-            </label>
-            <div class="flex gap-0 border border-gray-300 focus-within:border-[#111111] transition-colors">
-              <span class="font-sans text-gray-300 text-sm px-4 flex items-center select-none border-r border-gray-200">
-                /
-              </span>
-              <input
-                type="text"
-                name="dir_path"
-                value={@dir_path}
-                placeholder="Volumes/drive/film/2024"
-                phx-change="set_path"
-                phx-debounce="200"
-                autocomplete="off"
-                spellcheck="false"
-                class="flex-1 bg-transparent px-4 py-4 font-mono text-sm text-[#111111] placeholder-gray-300 focus:outline-none"
-              />
-              <%= if @dir_path != "" do %>
-                <button
-                  type="button"
-                  phx-click="set_path"
-                  phx-value-dir_path=""
-                  class="px-4 text-gray-300 hover:text-gray-600 transition-colors font-sans text-sm border-l border-gray-200"
-                >
-                  ×
-                </button>
-              <% end %>
-              <button
-                :if={@can_browse}
-                type="button"
-                phx-click="browse_directory"
-                class="px-4 py-4 font-sans text-[10px] uppercase tracking-widest text-gray-400 hover:text-[#111111] border-l border-gray-200 hover:bg-gray-50 transition-colors shrink-0"
-              >
-                Browse
-              </button>
-            </div>
+        <form phx-submit="ingest" class="mt-10 mb-10 font-sans">
+          <label for="dir_path" class="mb-2 block text-sm font-semibold">Folder</label>
+          <div class="flex overflow-hidden rounded-2xl border border-line bg-white transition-colors focus-within:border-kitty focus-within:ring-2 focus-within:ring-kitty-soft">
+            <input
+              type="text"
+              id="dir_path"
+              name="dir_path"
+              value={@dir_path}
+              placeholder="Choose or paste a folder"
+              phx-change="set_path"
+              phx-debounce="200"
+              autocomplete="off"
+              spellcheck="false"
+              class="min-w-0 flex-1 bg-transparent px-5 py-4 text-sm placeholder-ink-soft/70 focus:outline-none"
+            />
+            <button
+              :if={@dir_path != ""}
+              type="button"
+              phx-click="set_path"
+              phx-value-dir_path=""
+              aria-label="Clear folder"
+              class="px-4 text-ink-soft transition-colors hover:text-ink"
+            >
+              ×
+            </button>
+            <button
+              :if={@can_browse}
+              type="button"
+              phx-click="browse_directory"
+              class="shrink-0 border-l border-line px-6 text-sm font-semibold transition-colors hover:bg-kitty-soft"
+            >
+              Browse
+            </button>
           </div>
 
-          <%!-- Quick-access suggestions --%>
-          <div class="flex gap-2 mb-8 flex-wrap">
-            <%= for path <- @suggested_paths do %>
-              <button
-                type="button"
-                phx-click="set_path"
-                phx-value-dir_path={path}
-                class="font-mono text-[10px] text-gray-400 border border-gray-200 px-2.5 py-1 hover:border-gray-500 hover:text-gray-700 transition-colors"
-              >
-                {path}
-              </button>
-            <% end %>
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button
+              :for={path <- @suggested_paths}
+              type="button"
+              phx-click="set_path"
+              phx-value-dir_path={path}
+              class="rounded-full bg-cinna-soft px-3 py-1.5 text-xs transition-colors hover:bg-cinna/50"
+            >
+              {path}
+            </button>
           </div>
 
-          <%!-- Secondary controls --%>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+          <div class="mt-8 grid grid-cols-1 gap-5 md:grid-cols-2">
             <div>
-              <label class="font-sans text-[10px] uppercase tracking-[0.35em] text-gray-400 block mb-3">
-                Project
+              <label for="project" class="mb-2 block text-sm font-semibold">
+                Project <span class="font-normal text-ink-soft">(optional)</span>
               </label>
               <input
                 type="text"
+                id="project"
                 name="project"
                 value={@project}
-                placeholder="e.g. 2024-film-roll-01"
-                class="w-full border border-gray-300 focus:border-[#111111] px-4 py-3 font-mono text-xs text-gray-700 focus:outline-none transition-colors bg-transparent placeholder-gray-300"
+                placeholder="e.g. Summer film roll"
+                class="w-full rounded-2xl border border-line bg-white px-5 py-3 text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
               />
             </div>
             <div>
-              <label class="font-sans text-[10px] uppercase tracking-[0.35em] text-gray-400 block mb-3">
-                Sample Size
-              </label>
+              <label for="sample" class="mb-2 block text-sm font-semibold">How many photos</label>
               <input
                 type="number"
+                id="sample"
                 name="sample"
                 value={@sample}
                 min="1"
                 max="14000"
-                class="w-full border border-gray-300 focus:border-[#111111] px-4 py-3 font-sans text-sm text-gray-700 focus:outline-none transition-colors bg-transparent"
+                class="w-full rounded-2xl border border-line bg-white px-5 py-3 text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
               />
-              <p class="mt-2 font-sans text-[9px] text-gray-400 leading-relaxed">
-                Random sample from the directory. Larger sets take longer.
+              <p class="mt-2 text-xs text-ink-soft">
+                Picked at random from the ones you don't have yet.
               </p>
             </div>
           </div>
 
-          <%!-- Submit --%>
-          <div class="flex items-center justify-between">
-            <div>
-              <%= if @import_error do %>
-                <p class="font-sans text-xs text-red-700">{@import_error}</p>
-              <% end %>
-            </div>
-            <%= if @status == :ingesting do %>
-              <div class="flex items-center gap-4">
-                <div class="flex items-center gap-2 font-sans text-xs text-gray-500">
-                  <span class="w-1.5 h-1.5 bg-[#111111] rounded-full animate-ping inline-block">
-                  </span>
-                  {@import_processed} / {@import_queued} processed
-                </div>
-                <button
-                  type="button"
-                  phx-click="stop"
-                  class="font-sans text-xs uppercase tracking-widest text-red-700 border border-red-300 px-4 py-2 hover:border-red-700 transition-colors"
-                >
-                  Stop
-                </button>
-              </div>
-            <% else %>
-              <button
-                type="submit"
-                disabled={@dir_path == ""}
-                class="font-sans text-xs uppercase tracking-[0.3em] bg-[#111111] text-[#fcfbf9] px-10 py-3.5 hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-              >
-                {if @status == :done, do: "Ingest Again →", else: "Ingest →"}
-              </button>
-            <% end %>
+          <div class="mt-8 flex items-center justify-between gap-6">
+            <p class="text-sm text-red-700">{@import_error}</p>
+            <button
+              :if={@status == :ingesting}
+              type="button"
+              phx-click="stop"
+              class="shrink-0 rounded-full border border-line px-6 py-3 text-sm font-semibold text-red-700 transition-colors hover:border-red-300 hover:bg-red-50"
+            >
+              Stop import
+            </button>
+            <button
+              :if={@status != :ingesting}
+              type="submit"
+              disabled={@dir_path == ""}
+              class="shrink-0 rounded-full bg-kitty px-8 py-3 text-base font-bold transition-colors hover:bg-[#ff9fb6] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {if @status == :done, do: "Import more", else: "Import"}
+            </button>
           </div>
         </form>
 
+        <%!-- Import progress --%>
+        <section
+          :if={@status in [:ingesting, :done]}
+          id="import-progress"
+          class="mb-10 rounded-3xl bg-kitty-soft p-6"
+        >
+          <%= cond do %>
+            <% @status == :ingesting and @total == 0 -> %>
+              <p class="font-sans text-lg font-bold">Looking through your folder…</p>
+            <% @total == 0 -> %>
+              <p class="font-sans text-lg font-bold">Nothing new to import</p>
+              <p class="mt-1 font-sans text-sm">
+                Every photo in that folder is already in your library.
+              </p>
+            <% true -> %>
+              <% ready = max(@total - min(@progress.left.convert, @total) - @unreadable, 0) %>
+              <div class="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <p class="font-sans text-lg font-bold">
+                    {ready} {if ready == 1, do: "photo", else: "photos"} ready to rate
+                  </p>
+                  <p class="mt-1 font-sans text-sm">
+                    <%= if @status == :done do %>
+                      All done.
+                      <span :if={@more > 0}>
+                        This folder has {@more} more new {if @more == 1, do: "photo", else: "photos"}.
+                      </span>
+                      <span :if={@unreadable > 0}>{@unreadable} couldn't be opened.</span>
+                      <span :if={@undescribed > 0}>
+                        {@undescribed} couldn't be described; you can retry them in the gallery.
+                      </span>
+                    <% else %>
+                      You can start now. Descriptions and tags fill in as they're ready.
+                    <% end %>
+                  </p>
+                </div>
+                <.link
+                  :if={ready > 0}
+                  navigate={~p"/gallery"}
+                  class="rounded-full bg-kitty px-5 py-2.5 font-sans text-sm font-bold hover:bg-[#ff9fb6] transition-colors"
+                >
+                  Open gallery
+                </.link>
+              </div>
+
+              <div :if={@status == :ingesting} class="mt-6 space-y-5">
+                <% undescribed = @progress.left.convert + @progress.left.describe %>
+                <.step
+                  label="Getting photos ready"
+                  step={:convert}
+                  left={@progress.left.convert}
+                  total={@total}
+                  progress={@progress}
+                  color="bg-cinna"
+                />
+                <.step
+                  label="Describing"
+                  step={:describe}
+                  left={undescribed}
+                  total={@total}
+                  progress={@progress}
+                  color="bg-[#ff9fb6]"
+                />
+                <% average = @progress.average_ms.describe %>
+                <p :if={average || vision_device()} class="font-sans text-xs text-ink-soft">
+                  <span :if={average}>
+                    About {duration(average * undescribed)} of describing left.
+                  </span>
+                  <span :if={vision_device()}>Describing on: {vision_device()}.</span>
+                </p>
+              </div>
+
+              <p :if={@progress.last_error} class="mt-4 font-sans text-xs text-[#a3324f]">
+                Trying again after a problem: {@progress.last_error}
+              </p>
+          <% end %>
+        </section>
+
         <%!-- Activity log --%>
         <%= if @activity_log != [] do %>
-          <div class="border border-gray-200">
-            <div class="flex items-center justify-between px-4 py-2.5 border-b border-gray-200 bg-gray-50">
-              <span class="font-sans text-[10px] uppercase tracking-widest text-gray-500">
-                <%= cond do %>
-                  <% @status == :done and @import_failed_count > 0 -> %>
-                    Done — {@import_processed - @import_failed_count} curated ·
-                    <span class="text-red-500">{@import_failed_count} failed</span>
-                  <% @status == :done -> %>
-                    Done — {@import_processed} curated
-                  <% true -> %>
-                    Processing...
-                <% end %>
+          <div class="overflow-hidden rounded-2xl border border-line bg-white">
+            <div class="flex items-center justify-between px-4 py-2.5 border-b border-line">
+              <span class="font-sans text-sm font-semibold">
+                Activity
               </span>
               <button
                 phx-click="clear_log"
-                class="font-sans text-[10px] text-gray-400 hover:text-gray-700 uppercase tracking-widest transition-colors"
+                class="font-sans text-xs text-ink-soft transition-colors hover:text-ink"
               >
                 Clear
               </button>
             </div>
-            <div class="divide-y divide-gray-100 max-h-80 overflow-y-auto">
+            <div class="divide-y divide-line max-h-80 overflow-y-auto">
               <%= for entry <- @activity_log do %>
                 <%= if Map.get(entry, :status) == :failed do %>
                   <div class="flex items-center gap-3 px-4 py-2 font-mono text-xs bg-red-50/50">
                     <span class="w-3 shrink-0 text-red-400">✗</span>
-                    <span class="w-52 shrink-0 text-red-400 truncate">{entry.filename}</span>
-                    <span class="flex-1 text-red-300 truncate italic">{entry.subject}</span>
-                    <span class="shrink-0 font-sans text-[9px] uppercase tracking-wider text-red-300">
+                    <span class="w-52 shrink-0 text-red-700 truncate">{entry.filename}</span>
+                    <span class="flex-1 text-red-700 truncate">{entry.subject}</span>
+                    <span class="shrink-0 font-sans text-xs text-red-700">
                       failed
                     </span>
                   </div>
                 <% else %>
                   <div class="flex items-center gap-3 px-4 py-2 font-mono text-xs">
                     <span class="w-3 shrink-0 text-gray-300">·</span>
-                    <span class="w-52 shrink-0 text-gray-400 truncate">{entry.filename}</span>
-                    <span class="flex-1 text-gray-500 truncate italic">{entry.subject}</span>
-                    <span class="shrink-0 font-sans text-[9px] uppercase tracking-wider text-gray-400">
-                      {entry.content_type}
+                    <span class="w-52 shrink-0 text-ink-soft truncate">{entry.filename}</span>
+                    <span class="flex-1 text-ink truncate">{entry.subject}</span>
+                    <span class="shrink-0 font-sans text-xs text-ink-soft">
+                      {entry.content_type && String.replace(entry.content_type, "_", " ")}
                     </span>
                   </div>
                 <% end %>
               <% end %>
             </div>
-          </div>
-        <% end %>
-
-        <%!-- Empty state links --%>
-        <%= if @activity_log == [] and @status == :idle do %>
-          <div class="mt-24 flex items-center gap-8 text-gray-300">
-            <div class="flex-1 h-px bg-gray-200"></div>
-            <.link
-              navigate={~p"/gallery"}
-              class="font-sans text-[10px] uppercase tracking-widest hover:text-gray-600 transition-colors"
-            >
-              View Archive →
-            </.link>
-            <div class="flex-1 h-px bg-gray-200"></div>
           </div>
         <% end %>
       </div>

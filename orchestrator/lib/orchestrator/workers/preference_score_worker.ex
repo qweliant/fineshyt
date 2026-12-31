@@ -49,7 +49,7 @@ defmodule Orchestrator.Workers.PreferenceScoreWorker do
             Phoenix.PubSub.broadcast(
               Orchestrator.PubSub,
               "photo_updates",
-              {:preference_scores_updated, version}
+              {:photo_scored, photo_id}
             )
 
             :ok

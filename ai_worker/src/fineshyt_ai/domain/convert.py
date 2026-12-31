@@ -15,28 +15,34 @@ from fineshyt_ai.imaging.quality import compute_quality_scores
 from fineshyt_ai.schemas.convert import ConvertResponse, ExifResponse, QualityScoresResponse
 
 
-def convert(data: bytes, filename: str) -> ConvertResponse:
+def convert(data: bytes, filename: str, rotate: int | None = None) -> ConvertResponse:
     """Open → score → resize → write JPEG → return the new path + scores.
 
-    Takes the source bytes + original filename (uploaded by the orchestrator)
-    rather than a path, so the source file never needs to be readable from
-    inside this container — it may live on a drive Docker can't bind-mount.
-    The filename's extension drives RAW-vs-PIL backend selection.
+    Takes bytes because the source may be a RAW's embedded preview, or live on
+    a drive Docker can't bind-mount. The filename's extension drives
+    RAW-vs-PIL backend selection.
 
     Quality scoring runs on the full-resolution source before downsize —
     the 1440 JPEG has already lost the high-frequency detail that
     sharpness relies on. EXIF is read from the source too, before
     conversion strips it.
+
+    `rotate` (degrees counter-clockwise) replaces the image's own orientation
+    tag, for RAW previews whose orientation is only known from the RAW.
     """
     ext = Path(filename).suffix.lower()
     captured_at = extract_captured_at(BytesIO(data), ext)
-    img = open_as_pil(BytesIO(data), ext)
+    img = open_as_pil(BytesIO(data), ext, rotate)
     scores = compute_quality_scores(img)
     img = resize_to_long_edge(img, 1440)
 
     STATIC_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     out = unique_output_path(STATIC_UPLOADS_DIR, Path(filename).stem)
-    img.save(out, "JPEG", quality=82, optimize=True)
+    try:
+        img.save(out, "JPEG", quality=82, optimize=True)
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise
 
     return ConvertResponse(
         jpeg_path=str(out),

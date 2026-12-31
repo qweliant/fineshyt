@@ -72,6 +72,75 @@ defmodule OrchestratorWeb.Layouts do
     """
   end
 
+  @doc "The header on every light page: wordmark, navigation and flash messages."
+  attr :active, :atom, required: true, values: [:import, :gallery, :projects, :report]
+  attr :flash, :map, required: true
+
+  def site_header(assigns) do
+    ~H"""
+    <header class="sticky top-0 z-40 border-b border-line bg-paper/95 backdrop-blur">
+      <div class="flex flex-wrap items-center justify-between gap-x-8 gap-y-2 px-6 py-3 md:px-10">
+        <.link navigate={~p"/gallery"} class="flex items-center gap-2.5 text-ink">
+          <.bow class="h-5 w-8" />
+          <span class="font-serif text-2xl font-black tracking-tight">fineshyt</span>
+        </.link>
+        <nav class="flex items-center gap-1 font-sans text-sm">
+          <.nav_link to={~p"/"} active={@active == :import}>Import</.nav_link>
+          <.nav_link to={~p"/gallery"} active={@active == :gallery}>Gallery</.nav_link>
+          <.nav_link to={~p"/review"}>Review</.nav_link>
+          <.nav_link to={~p"/projects"} active={@active == :projects}>Projects</.nav_link>
+          <.link
+            navigate={~p"/report"}
+            aria-current={@active == :report && "page"}
+            class={[
+              "ml-2 px-2 py-2 text-xs transition-colors hover:text-ink",
+              if(@active == :report, do: "text-ink", else: "text-ink-soft")
+            ]}
+          >
+            Report a problem
+          </.link>
+        </nav>
+      </div>
+    </header>
+    <.flash_group flash={@flash} />
+    """
+  end
+
+  attr :to, :string, required: true
+  attr :active, :boolean, default: false
+  slot :inner_block, required: true
+
+  defp nav_link(assigns) do
+    ~H"""
+    <.link
+      navigate={@to}
+      aria-current={@active && "page"}
+      class={[
+        "rounded-full px-4 py-2 transition-colors",
+        @active && "bg-kitty-soft font-semibold text-ink",
+        !@active && "text-ink-soft hover:bg-kitty-soft/60 hover:text-ink"
+      ]}
+    >
+      {render_slot(@inner_block)}
+    </.link>
+    """
+  end
+
+  @doc "The little bow used as the app's mark."
+  attr :class, :string, default: nil
+
+  def bow(assigns) do
+    ~H"""
+    <svg viewBox="0 0 64 40" class={@class} aria-hidden="true">
+      <g fill="var(--color-kitty)" stroke="var(--color-ink)" stroke-width="3" stroke-linejoin="round">
+        <path d="M28 20C20 8 9 3 5 6s-3 25 0 28 15-2 23-14Z" />
+        <path d="M36 20C44 8 55 3 59 6s3 25 0 28-15-2-23-14Z" />
+        <circle cx="32" cy="20" r="6.5" />
+      </g>
+    </svg>
+    """
+  end
+
   @doc """
   Shows the flash group with standard titles and content.
 
