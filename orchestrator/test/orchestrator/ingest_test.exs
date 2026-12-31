@@ -151,6 +151,29 @@ defmodule Orchestrator.IngestTest do
     end)
   end
 
+  test "a sample is picked from photos not in the library yet", ctx do
+    add(ctx.jpeg, ctx.source)
+    dir = Path.join(ctx.tmp_dir, "folder")
+    File.mkdir_p!(dir)
+    names = ["DSC_1234.jpg", "DSC_1234 copy.jpg", "DSC_2001.nef", "DSC_2001.jpg", "DSC_2002.jpg"]
+    for name <- names, do: File.write!(Path.join(dir, name), "")
+
+    assert :ok = perform_job(LocalBatchImportWorker, %{"dir_path" => dir, "sample" => 2})
+    assert_received {:import_started, 2, 0}
+
+    picked =
+      for job <- all_enqueued(worker: ConversionWorker),
+          do: Photos.normalize_stem(job.args["file_path"])
+
+    assert Enum.sort(picked) == ["DSC_2001", "DSC_2002"]
+
+    # With both a RAW and a JPEG, the JPEG is used.
+    refute Enum.any?(all_enqueued(worker: ConversionWorker), &(&1.args["file_path"] =~ ".nef"))
+
+    assert :ok = perform_job(LocalBatchImportWorker, %{"dir_path" => dir, "sample" => 1})
+    assert_received {:import_started, 1, 1}
+  end
+
   test "a missing folder is reported and not retried" do
     capture_log(fn ->
       assert {:cancel, _} = perform_job(LocalBatchImportWorker, %{"dir_path" => "/nope"})

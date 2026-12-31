@@ -5,11 +5,11 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
 
   require Logger
 
+  alias Orchestrator.{Photos, RawPreview}
+
   # Formats Pillow can open natively in the ai_worker
   @pillow_exts ~w(.tif .tiff .jpg .jpeg .png .webp .bmp .tga .psd)
-  # Camera RAW formats handled by rawpy in the ai_worker
-  @raw_exts ~w(.cr2 .cr3 .nef .arw .dng .raf .orf .rw2 .pef .srw .x3f .3fr .erf .mef .mos .nrw .raw)
-  @all_exts MapSet.new(@pillow_exts ++ @raw_exts)
+  @all_exts MapSet.new(@pillow_exts ++ RawPreview.raw_exts())
 
   @impl Oban.Worker
   def perform(%Oban.Job{
@@ -22,34 +22,28 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
 
     # Expand so a hand-typed `~/Pictures` works.
     with {:ok, file_paths} <- scan_directory(Path.expand(dir_path)) do
-      total_found = length(file_paths)
-
-      sampled =
-        case sample do
-          n when is_integer(n) and n > 0 and n < total_found -> Enum.take_random(file_paths, n)
-          _ -> file_paths
-        end
-
-      # Use Photos.normalize_stem/1 on both sides so an incoming
-      # `IMG_001 copy.NEF` collides with an already-ingested `IMG_001.jpg`
-      # (Finder-copy dedup at ingest time; see also `mix fineshyt.detect_dup_copies`
-      # for cleaning up history that already slipped through).
-      stems = Enum.map(sampled, &Orchestrator.Photos.normalize_stem/1)
-      already_done = Orchestrator.Photos.existing_stems(stems)
+      # Drop what's in the library before picking, so asking for 50 gets 50.
+      # `normalize_stem/1` makes `IMG_001 copy.NEF` count as `IMG_001.jpg`, and
+      # a RAW and JPEG with the same name count as one photo, for which the
+      # JPEG is used: it's quicker and looks the way the camera showed it.
+      stems = Enum.map(file_paths, &Photos.normalize_stem/1)
+      already_done = Photos.existing_stems(stems)
 
       new_paths =
-        Enum.reject(sampled, fn path ->
-          MapSet.member?(already_done, Orchestrator.Photos.normalize_stem(path))
-        end)
+        file_paths
+        |> Enum.sort_by(&preference/1)
+        |> Enum.uniq_by(&Photos.normalize_stem/1)
+        |> Enum.reject(&MapSet.member?(already_done, Photos.normalize_stem(&1)))
+        |> Enum.shuffle()
 
-      skipped = length(sampled) - length(new_paths)
-      if skipped > 0, do: Logger.info("Skipping #{skipped} already-processed files.")
+      picked =
+        if is_integer(sample) and sample > 0, do: Enum.take(new_paths, sample), else: new_paths
 
       Logger.info(
-        "Found #{length(sampled)}/#{total_found} files, queuing #{length(new_paths)} for conversion + curation..."
+        "Found #{length(file_paths)} files, #{length(new_paths)} new; importing #{length(picked)}."
       )
 
-      for file_path <- new_paths do
+      for file_path <- picked do
         ref = make_ref() |> inspect()
 
         %{
@@ -62,11 +56,7 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
         |> Oban.insert()
       end
 
-      Phoenix.PubSub.broadcast(
-        Orchestrator.PubSub,
-        "photo_updates",
-        {:import_started, length(new_paths)}
-      )
+      Photos.broadcast({:import_started, length(picked), length(new_paths) - length(picked)})
 
       :ok
     else
@@ -75,6 +65,14 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
         Phoenix.PubSub.broadcast(Orchestrator.PubSub, "photo_updates", {:import_failed, detail})
         # The folder won't fix itself, so don't retry.
         {:cancel, detail}
+    end
+  end
+
+  defp preference(path) do
+    cond do
+      String.downcase(Path.extname(path)) in ~w(.jpg .jpeg) -> 0
+      RawPreview.raw?(path) -> 2
+      true -> 1
     end
   end
 

@@ -12,7 +12,8 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   ## Flow
 
-    1. Read the source bytes locally and upload them (multipart) to
+    1. Read the source bytes locally (for a RAW, the JPEG preview inside it if
+       `Orchestrator.RawPreview` can get one) and upload them (multipart) to
        `http://127.0.0.1:8000/api/v1/convert` with a 60s timeout (rawpy on a
        large RAW file can take that long). Uploading bytes rather than a path
        means the worker container never needs filesystem access to the
@@ -31,7 +32,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   require Logger
 
-  alias Orchestrator.{ErrorLog, Ingest, Photos}
+  alias Orchestrator.{ErrorLog, Ingest, Photos, RawPreview}
 
   @worker_name "ConversionWorker"
 
@@ -77,11 +78,9 @@ defmodule Orchestrator.Workers.ConversionWorker do
     # Read the source bytes here (the native orchestrator can read any path
     # the host can, including external drives Docker Desktop can't bind-mount)
     # and upload them, rather than handing the worker a path it can't resolve.
-    # The basename carries the extension the worker uses to pick its RAW vs
-    # PIL decode path.
-    case File.read(file_path) do
-      {:ok, image_binary} ->
-        upload_and_convert(job, image_binary, file_path, ref, source, project)
+    case read_image(file_path) do
+      {:ok, upload} ->
+        upload_and_convert(job, upload, file_path, ref, source, project)
 
       {:error, posix} ->
         Logger.error("Could not read source file #{Path.basename(file_path)}: #{inspect(posix)}")
@@ -94,15 +93,33 @@ defmodule Orchestrator.Workers.ConversionWorker do
     end
   end
 
-  defp upload_and_convert(job, image_binary, file_path, ref, source, project) do
-    form_fields = [
-      file:
-        {image_binary,
-         filename: Path.basename(file_path), content_type: "application/octet-stream"}
-    ]
+  # The filename's extension picks the worker's RAW or PIL decode path.
+  defp read_image(file_path) do
+    name = Path.basename(file_path)
 
+    case RawPreview.fetch(file_path) do
+      {:ok, preview} ->
+        {:ok,
+         %{
+           form: [
+             file: file_part(preview.jpeg, Path.rootname(name) <> ".jpg"),
+             rotate: "#{preview.rotate}"
+           ],
+           captured_at: preview.captured_at
+         }}
+
+      :none ->
+        with {:ok, data} <- File.read(file_path),
+             do: {:ok, %{form: [file: file_part(data, name)], captured_at: nil}}
+    end
+  end
+
+  defp file_part(data, name),
+    do: {data, filename: name, content_type: "application/octet-stream"}
+
+  defp upload_and_convert(job, upload, file_path, ref, source, project) do
     case Req.post(Orchestrator.AiWorker.url("/api/v1/convert"),
-           form_multipart: form_fields,
+           form_multipart: upload.form,
            # rawpy on a large RAW file can take up to 60s
            receive_timeout: 60_000
          ) do
@@ -123,7 +140,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
           technical_score: body["technical_score"],
           sharpness_score: body["sharpness_score"],
           exposure_score: body["exposure_score"],
-          captured_at: body["captured_at"]
+          captured_at: upload.captured_at || body["captured_at"]
         }
 
         case Ingest.add_photo(attrs, ref) do

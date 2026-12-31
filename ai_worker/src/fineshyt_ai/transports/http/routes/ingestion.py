@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from fineshyt_ai.domain import convert as convert_domain
 from fineshyt_ai.errors import error_detail
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/v1", tags=["Ingestion"])
 
 
 @router.post("/convert", response_model=ConvertResponse)
-def convert_file(file: UploadFile = File(...)):
+def convert_file(file: UploadFile = File(...), rotate: int | None = Form(default=None)):
     """Convert an uploaded source image to a resized JPEG + scores.
 
     Receives the source bytes as a multipart upload (the orchestrator reads
@@ -30,7 +30,7 @@ def convert_file(file: UploadFile = File(...)):
     # Sync on purpose: decoding is CPU-bound, so it belongs in a thread.
     data = file.file.read()
     try:
-        return convert_domain.convert(data, file.filename or "")
+        return convert_domain.convert(data, file.filename or "", rotate)
     except Exception as e:
         raise HTTPException(
             status_code=500,

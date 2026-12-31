@@ -46,6 +46,7 @@ defmodule OrchestratorWeb.CuratorLive do
       |> assign(:project, "")
       |> assign(:total, 0)
       |> assign(:unreadable, 0)
+      |> assign(:more, 0)
       |> assign(:undescribed, 0)
       |> assign(:import_error, nil)
       |> assign(:activity_log, activity_log)
@@ -100,6 +101,7 @@ defmodule OrchestratorWeb.CuratorLive do
        import_error: nil,
        total: 0,
        unreadable: 0,
+       more: 0,
        undescribed: 0,
        activity_log: []
      )
@@ -130,8 +132,9 @@ defmodule OrchestratorWeb.CuratorLive do
   @impl Phoenix.LiveView
   def handle_info(:tick, socket), do: {:noreply, refresh(socket)}
 
-  def handle_info({:import_started, count}, socket) do
-    {:noreply, socket |> assign(status: :ingesting, total: count) |> refresh()}
+  # `more` is how many new photos the folder has beyond the ones picked.
+  def handle_info({:import_started, count, more}, socket) do
+    {:noreply, socket |> assign(status: :ingesting, total: count, more: more) |> refresh()}
   end
 
   def handle_info({:import_failed, reason}, socket) do
@@ -349,7 +352,9 @@ defmodule OrchestratorWeb.CuratorLive do
                 max="14000"
                 class="w-full rounded-2xl border border-line bg-white px-5 py-3 text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
               />
-              <p class="mt-2 text-xs text-ink-soft">Picked at random from the folder.</p>
+              <p class="mt-2 text-xs text-ink-soft">
+                Picked at random from the ones you don't have yet.
+              </p>
             </div>
           </div>
 
@@ -386,7 +391,7 @@ defmodule OrchestratorWeb.CuratorLive do
             <% @total == 0 -> %>
               <p class="font-sans text-lg font-bold">Nothing new to import</p>
               <p class="mt-1 font-sans text-sm">
-                Every photo we picked from that folder is already in your library.
+                Every photo in that folder is already in your library.
               </p>
             <% true -> %>
               <% ready = max(@total - min(@progress.left.convert, @total) - @unreadable, 0) %>
@@ -397,7 +402,11 @@ defmodule OrchestratorWeb.CuratorLive do
                   </p>
                   <p class="mt-1 font-sans text-sm">
                     <%= if @status == :done do %>
-                      All done. <span :if={@unreadable > 0}>{@unreadable} couldn't be opened.</span>
+                      All done.
+                      <span :if={@more > 0}>
+                        This folder has {@more} more new {if @more == 1, do: "photo", else: "photos"}.
+                      </span>
+                      <span :if={@unreadable > 0}>{@unreadable} couldn't be opened.</span>
                       <span :if={@undescribed > 0}>
                         {@undescribed} couldn't be described; you can retry them in the gallery.
                       </span>

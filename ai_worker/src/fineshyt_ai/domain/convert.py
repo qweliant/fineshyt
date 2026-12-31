@@ -15,7 +15,7 @@ from fineshyt_ai.imaging.quality import compute_quality_scores
 from fineshyt_ai.schemas.convert import ConvertResponse, ExifResponse, QualityScoresResponse
 
 
-def convert(data: bytes, filename: str) -> ConvertResponse:
+def convert(data: bytes, filename: str, rotate: int | None = None) -> ConvertResponse:
     """Open → score → resize → write JPEG → return the new path + scores.
 
     Takes the source bytes + original filename (uploaded by the orchestrator)
@@ -27,10 +27,13 @@ def convert(data: bytes, filename: str) -> ConvertResponse:
     the 1440 JPEG has already lost the high-frequency detail that
     sharpness relies on. EXIF is read from the source too, before
     conversion strips it.
+
+    `rotate` (degrees counter-clockwise) replaces the image's own orientation
+    tag, for RAW previews whose orientation is only known from the RAW.
     """
     ext = Path(filename).suffix.lower()
     captured_at = extract_captured_at(BytesIO(data), ext)
-    img = open_as_pil(BytesIO(data), ext)
+    img = open_as_pil(BytesIO(data), ext, rotate)
     scores = compute_quality_scores(img)
     img = resize_to_long_edge(img, 1440)
 

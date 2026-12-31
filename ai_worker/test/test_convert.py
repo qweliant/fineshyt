@@ -48,3 +48,25 @@ def test_the_llm_gets_a_small_image():
     buf = BytesIO()
     Image.new("RGB", (1440, 960), "pink").save(buf, "JPEG")
     assert Image.open(BytesIO(curate.shrink(buf.getvalue()))).size == (768, 512)
+
+
+def test_sideways_photos_are_turned_upright(tmp_path, monkeypatch):
+    monkeypatch.setattr(convert, "STATIC_UPLOADS_DIR", tmp_path)
+    img = Image.new("RGB", (60, 40), "white")
+    img.paste("black", (0, 0, 20, 40))  # Dark on the left.
+    tag = Image.Exif()
+    tag[274] = 6  # Needs a quarter turn clockwise.
+    buf = BytesIO()
+    img.save(buf, "JPEG", exif=tag)
+
+    def post(**data):
+        files = {"file": ("a.jpg", buf.getvalue())}
+        res = TestClient(app).post("/api/v1/convert", files=files, data=data)
+        return Image.open(res.json()["jpeg_path"]).convert("L")
+
+    # Clockwise puts the left edge on top, whether the photo's tag says so or
+    # the RAW did. An explicit value wins, so it's never turned twice.
+    for out in (post(), post(rotate=270)):
+        assert out.size == (40, 60)
+        assert out.getpixel((20, 5)) < 60 < 200 < out.getpixel((20, 50))
+    assert post(rotate=0).size == (60, 40)

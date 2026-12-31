@@ -17,7 +17,7 @@ defmodule OrchestratorWeb.CuratorLiveTest do
 
     Orchestrator.Repo.delete_all(Oban.Job)
     job = insert_conversion()
-    send(view.pid, {:import_started, 1})
+    send(view.pid, {:import_started, 1, 7})
     assert render(view) =~ "0 photos ready to rate"
 
     # A reload picks the import back up.
@@ -28,12 +28,13 @@ defmodule OrchestratorWeb.CuratorLiveTest do
     send(view.pid, {:conversion_failed, "ref", "a.nef", "corrupt"})
     html = render(view)
     assert html =~ "All done."
+    assert html =~ "7 more new photos"
     assert html =~ "1 couldn&#39;t be opened."
   end
 
   test "an import with nothing new finishes", %{conn: conn} do
     {:ok, view, _} = live(conn, "/")
-    send(view.pid, {:import_started, 0})
+    send(view.pid, {:import_started, 0, 0})
     assert render(view) =~ "Nothing new to import"
   end
 
