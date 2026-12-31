@@ -903,13 +903,20 @@ fn configure_llama(cmd: &mut Command, port: u16, device: &Device) {
         // image half has its own flag and would still take a GPU.
         Device::Cpu => {
             cmd.args(["--device", "none", "--no-mmproj-offload"]);
-            // Two short of every real core, to leave the computer usable.
-            cmd.args(["-t", &threads(2).saturating_sub(2).max(2).to_string()]);
         }
         Device::Gpu(gpu) => {
             cmd.args(["--device", &gpu.id, "-ngl", &gpu.layers.to_string()]);
             cmd.env("MTMD_BACKEND_DEVICE", &gpu.id);
         }
+    }
+    let cpu_helps = match device {
+        Device::Default => false,
+        Device::Cpu => true,
+        Device::Gpu(gpu) => gpu.layers < ALL_LAYERS,
+    };
+    if cpu_helps {
+        // Two short of every real core, to leave the computer usable.
+        cmd.args(["-t", &threads(2).saturating_sub(2).max(2).to_string()]);
     }
 }
 
@@ -921,6 +928,9 @@ enum Device {
     Cpu,
     Gpu(Gpu),
 }
+
+/// Layers in the language half of LLAMA_MODEL_HF, counting the output.
+const ALL_LAYERS: u32 = 29;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Gpu {
@@ -937,6 +947,7 @@ impl Device {
         match self {
             Device::Default => None,
             Device::Cpu => Some("CPU".into()),
+            Device::Gpu(gpu) if gpu.layers < ALL_LAYERS => Some(format!("{} and CPU", gpu.name)),
             Device::Gpu(gpu) => Some(gpu.name.clone()),
         }
     }
@@ -985,8 +996,9 @@ fn list_devices(llama_bin: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The GPU with the most free memory, if it can hold enough of the model to
-/// beat the CPU. Lines look like
+/// The GPU with the most free memory, if it can at least hold the image half
+/// of the model. That half is most of the work: on a laptop CPU, 35 of the 50
+/// seconds a photo takes. The CPU can run the rest. Lines look like
 /// `  Vulkan0: NVIDIA GeForce RTX 4060 (8188 MiB, 7401 MiB free)`.
 fn best_gpu(list: &str) -> Option<Gpu> {
     // Estimates for LLAMA_MODEL_HF at `-c 8192`; revisit when it changes.
@@ -994,8 +1006,6 @@ fn best_gpu(list: &str) -> Option<Gpu> {
     const FIXED_MIB: u32 = 2300;
     // 4.4 GiB of weights over 28 layers and the output, plus their context.
     const LAYER_MIB: u32 = 170;
-    const ALL_LAYERS: u32 = 29;
-    const MIN_LAYERS: u32 = 8;
 
     list.lines()
         .filter_map(|line| {
@@ -1014,8 +1024,8 @@ fn best_gpu(list: &str) -> Option<Gpu> {
         })
         .max_by_key(|(free, ..)| *free)
         .and_then(|(free, id, name)| {
-            let layers = (free.saturating_sub(FIXED_MIB) / LAYER_MIB).min(ALL_LAYERS);
-            (layers >= MIN_LAYERS).then(|| Gpu { id: id.into(), name: name.into(), layers })
+            let layers = (free.checked_sub(FIXED_MIB)? / LAYER_MIB).min(ALL_LAYERS);
+            Some(Gpu { id: id.into(), name: name.into(), layers })
         })
 }
 
@@ -1677,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_a_gpu_only_when_the_model_fits_well_enough() {
+    fn picks_a_gpu_that_fits_at_least_the_image_half() {
         let list = |lines: &[&str]| format!("Available devices:\n{}\n", lines.join("\n"));
         let layers = |line: &str| best_gpu(&list(&[line])).map(|g| g.layers);
 
@@ -1688,7 +1698,8 @@ mod tests {
         assert_eq!(gpu.layers, 29);
 
         assert_eq!(layers("  Vulkan0: NVIDIA GeForce RTX 3050 (6144 MiB, 5400 MiB free)"), Some(18));
-        assert_eq!(layers("  Vulkan0: NVIDIA GeForce GTX 1650 (4096 MiB, 3500 MiB free)"), None);
+        assert_eq!(layers("  Vulkan0: NVIDIA GeForce GTX 1650 (4096 MiB, 2300 MiB free)"), Some(0));
+        assert_eq!(layers("  Vulkan0: NVIDIA GeForce GTX 1050 (2048 MiB, 1900 MiB free)"), None);
         assert_eq!(layers("  Vulkan0: Intel(R) Iris(R) Xe Graphics (16000 MiB, 15000 MiB free)"), None);
         assert_eq!(layers("  Metal: Apple M3 (12124 MiB, 12123 MiB free)"), None);
         assert_eq!(layers("garbage: ("), None);
@@ -1700,6 +1711,14 @@ mod tests {
             "  Vulkan1: AMD Radeon RX 7600M XT (8176 MiB, 7900 MiB free)",
         ]);
         assert_eq!(best_gpu(&both).unwrap().id, "Vulkan1");
+
+        // A real 4 GB laptop, with Windows line endings. The CPU helps here.
+        let laptop = "Available devices:\r\n  Vulkan0: Intel(R) UHD Graphics (8028 MiB, 7370 MiB free)\r\n  \
+                      Vulkan1: NVIDIA GeForce RTX 3050 Ti Laptop GPU (3962 MiB, 3367 MiB free)\r\n";
+        let gpu = best_gpu(laptop).unwrap();
+        assert_eq!((gpu.id.as_str(), gpu.layers), ("Vulkan1", 6));
+        let label = Device::Gpu(gpu).label().unwrap();
+        assert_eq!(label, "NVIDIA GeForce RTX 3050 Ti Laptop GPU and CPU");
     }
 
     #[test]
