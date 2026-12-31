@@ -61,12 +61,8 @@ def score_preference(request: PreferenceScoreRequest):
     try:
         return preference_domain.score(request.embeddings)
     except NoModelTrainedError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=error_detail(
-                "preference_score", e, n_embeddings=len(request.embeddings),
-            ),
-        )
+        # Normal until enough photos are rated, so not worth a traceback each.
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(
             status_code=500,

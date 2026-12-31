@@ -6,11 +6,11 @@ defmodule Orchestrator.ProblemReport do
   pastes it into their own email or a GitHub issue.
 
   The desktop shell passes what only it knows: `FINESHYT_VERSION`,
-  `FINESHYT_LOG_DIR` and `VISION_DEVICE_FILE`. It makes its own report
+  `FINESHYT_LOG_DIR`, and see `Orchestrator.Hardware`. It makes its own report
   when startup fails, because this app isn't running then.
   """
 
-  alias Orchestrator.ErrorLog
+  alias Orchestrator.{ErrorLog, Hardware}
   alias Orchestrator.ProblemReport.Redact
 
   @logs ~w(orchestrator ai_worker llama-server orchestrator-crash ai_worker-crash llama-server-crash)
@@ -96,26 +96,26 @@ defmodule Orchestrator.ProblemReport do
     "#{name} #{version} (#{arch})"
   end
 
-  @doc """
-  What the vision model runs on, or `nil`. Only Windows has a choice to report.
+  defp device do
+    case {Hardware.info(), :os.type()} do
+      {%{"device" => name} = info, _} when is_binary(name) ->
+        %{"run_on" => run_on, "effort" => effort} = Hardware.settings()
+        "#{name}\nGraphics cards: #{graphics_cards(info)}\nSettings: #{run_on}, #{effort}"
 
-  A file, because the shell moves the model to the CPU if the GPU lets it down.
-  """
-  def vision_device do
-    with path when is_binary(path) <- System.get_env("VISION_DEVICE_FILE"),
-         {:ok, name} when name != "" <- File.read(path) do
-      name
-    else
-      _ -> nil
+      {_, {:unix, :darwin}} ->
+        "Mac graphics (Metal)"
+
+      _ ->
+        "unknown"
     end
   end
 
-  defp device do
-    case {vision_device(), :os.type()} do
-      {name, _} when is_binary(name) -> name
-      {nil, {:unix, :darwin}} -> "Mac graphics (Metal)"
-      _ -> "unknown"
-    end
+  defp graphics_cards(%{"error" => error}) when is_binary(error), do: "check failed: #{error}"
+  defp graphics_cards(%{"cards" => []}), do: "none found"
+
+  defp graphics_cards(%{"cards" => cards, "gave_up_on_card" => gave_up}) do
+    list = Enum.map_join(cards, "; ", &"#{&1["name"]} (#{&1["free"]} of #{&1["total"]} MiB free)")
+    if gave_up, do: list <> "; crashed on the card", else: list
   end
 
   defp now, do: DateTime.utc_now() |> Calendar.strftime("%Y-%m-%d %H:%M")

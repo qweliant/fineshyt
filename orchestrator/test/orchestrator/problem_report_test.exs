@@ -136,7 +136,28 @@ defmodule Orchestrator.ProblemReportTest do
     File.write!(Path.join(dir, "orchestrator.log"), old <> progress <> long <> "the end\xFF\n")
     File.write!(Path.join(dir, "llama-server.log"), "")
 
+    file = Path.join(dir, "hardware.json")
+
+    File.write!(
+      file,
+      Jason.encode!(%{
+        device: "CPU",
+        choosable: true,
+        cards: [%{name: "RTX 3050", free: 3301, total: 3962, integrated: false, layers: 5}],
+        all_layers: 29,
+        error: nil,
+        gave_up_on_card: true
+      })
+    )
+
+    System.put_env("FINESHYT_HARDWARE_FILE", file)
+    on_exit(fn -> System.delete_env("FINESHYT_HARDWARE_FILE") end)
+
     report = ProblemReport.build(dir)
+
+    assert report =~
+             "run on: CPU\nGraphics cards: RTX 3050 (3301 of 3962 MiB free); crashed on the card\n"
+
     refute report =~ "Anna"
     assert report =~ "Version: #{Application.spec(:orchestrator, :vsn)}"
     assert report =~ "ConversionWorker .CR3 (try 3 of 3): API 500: cannot identify"

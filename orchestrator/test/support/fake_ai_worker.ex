@@ -24,7 +24,14 @@ defmodule Orchestrator.FakeAiWorker do
       |> Plug.Conn.send_resp(status, Jason.encode!(body))
     end
 
-    server = start_supervised!({Bandit, plug: plug, port: 0, ip: :loopback, startup_log: false})
+    # Don't wait at the end of a test for connections `Req` keeps open.
+    options = [thousand_island_options: [shutdown_timeout: 0]]
+
+    server =
+      start_supervised!(
+        {Bandit, [plug: plug, port: 0, ip: :loopback, startup_log: false] ++ options}
+      )
+
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
 
     old = Application.get_env(:orchestrator, :ai_worker_url)
