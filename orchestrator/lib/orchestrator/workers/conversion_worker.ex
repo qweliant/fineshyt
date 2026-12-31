@@ -1,8 +1,8 @@
 defmodule Orchestrator.Workers.ConversionWorker do
   @moduledoc """
   Oban worker that hands a single source file (RAW or otherwise) to the
-  Python AI service for conversion to a resized JPEG, then enqueues an
-  `AiCurationWorker` job for the result.
+  Python AI service for conversion to a resized JPEG, then adds the result to
+  the library.
 
   ## Queue and concurrency
 
@@ -17,12 +17,12 @@ defmodule Orchestrator.Workers.ConversionWorker do
        large RAW file can take that long). Uploading bytes rather than a path
        means the worker container never needs filesystem access to the
        source — which matters when photos live on a drive Docker can't mount.
-    2. On HTTP 200, enqueue an `AiCurationWorker` job pointing at the
-       returned `jpeg_path`, carrying through `ref`, `source`, and
-       `project`.
+    2. On HTTP 200, hand the JPEG to `Orchestrator.Ingest.add_photo/2`,
+       which puts it in the gallery and queues its embedding and description.
     3. On any non-200, transport error, or exception: detail is logged,
        recorded to `Orchestrator.ErrorLog`, and `{:error, reason}` is
-       returned so Oban will retry up to `max_attempts: 3`.
+       returned so Oban will retry up to `max_attempts: 3`. The last failure
+       is broadcast as `{:conversion_failed, ref, basename, reason}`.
   """
 
   use Oban.Worker,
@@ -31,7 +31,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   require Logger
 
-  alias Orchestrator.ErrorLog
+  alias Orchestrator.{ErrorLog, Ingest, Photos}
 
   @worker_name "ConversionWorker"
 
@@ -57,6 +57,21 @@ defmodule Orchestrator.Workers.ConversionWorker do
     source = Map.get(args, "source", "local")
     project = Map.get(args, "project")
 
+    # A rerun after an interrupted attempt must not import the photo twice.
+    result =
+      if Photos.imported_from?(file_path),
+        do: :ok,
+        else: convert(job, file_path, ref, source, project)
+
+    with {:error, reason} <- result do
+      if job.attempt >= job.max_attempts,
+        do: Photos.broadcast({:conversion_failed, ref, Path.basename(file_path), reason})
+
+      result
+    end
+  end
+
+  defp convert(job, file_path, ref, source, project) do
     Logger.info("Converting #{Path.basename(file_path)}...")
 
     # Read the source bytes here (the native orchestrator can read any path
@@ -99,25 +114,26 @@ defmodule Orchestrator.Workers.ConversionWorker do
         # resolve it against ours by basename.
         local_jpeg_path = Orchestrator.Uploads.path(Path.basename(jpeg_path))
 
-        %{
-          "file_path" => local_jpeg_path,
-          # The original RAW/source path travels through the pipeline so
-          # AiCurationWorker can locate the XMP sidecar (which lives next
-          # to the source, not the converted JPEG) and persist it on the
-          # photo row for round-trip writes.
-          "source_path" => file_path,
-          "ref" => ref,
-          "source" => source,
-          "project" => project,
-          "technical_score" => body["technical_score"],
-          "sharpness_score" => body["sharpness_score"],
-          "exposure_score" => body["exposure_score"],
-          "captured_at" => body["captured_at"]
+        attrs = %{
+          file_path: local_jpeg_path,
+          # The original, which is where any XMP sidecar lives.
+          source_path: file_path,
+          source: source,
+          project: project,
+          technical_score: body["technical_score"],
+          sharpness_score: body["sharpness_score"],
+          exposure_score: body["exposure_score"],
+          captured_at: body["captured_at"]
         }
-        |> Orchestrator.Workers.AiCurationWorker.new()
-        |> Oban.insert()
 
-        :ok
+        case Ingest.add_photo(attrs, ref) do
+          {:ok, _photo} ->
+            :ok
+
+          {:error, reason} ->
+            record_error(job, Path.basename(file_path), "Save failed: #{inspect(reason)}", [])
+            {:error, "save failed: #{inspect(reason)}"}
+        end
 
       {:ok, %Req.Response{status: status, body: body}} ->
         detail = get_in(body, ["detail"]) || "status #{status}"

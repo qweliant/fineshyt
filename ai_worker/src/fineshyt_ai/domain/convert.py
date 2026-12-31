@@ -36,7 +36,11 @@ def convert(data: bytes, filename: str) -> ConvertResponse:
 
     STATIC_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     out = unique_output_path(STATIC_UPLOADS_DIR, Path(filename).stem)
-    img.save(out, "JPEG", quality=82, optimize=True)
+    try:
+        img.save(out, "JPEG", quality=82, optimize=True)
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise
 
     return ConvertResponse(
         jpeg_path=str(out),

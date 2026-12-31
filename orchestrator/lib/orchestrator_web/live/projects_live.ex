@@ -45,6 +45,10 @@ defmodule OrchestratorWeb.ProjectsLive do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
+  def handle_info({:photo_ready, _id}, socket) do
+    {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
+  end
+
   def handle_info(_unhandled, socket), do: {:noreply, socket}
 
   # ── render ────────────────────────────────────────────────────────────────
@@ -52,48 +56,26 @@ defmodule OrchestratorWeb.ProjectsLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <div class="min-h-screen bg-[#fcfbf9] text-[#111111] font-serif">
-      <%!-- Header --%>
-      <div class="border-b border-gray-200 px-8 py-4 flex items-center justify-between">
-        <div>
-          <span class="font-sans text-xs uppercase tracking-[0.4em] text-gray-400">fineshyt</span>
-          <span class="font-sans text-xs text-gray-200 ml-3">·</span>
-          <span class="font-sans text-xs uppercase tracking-widest text-gray-300 ml-3">projects</span>
-        </div>
-        <div class="flex items-center gap-6">
-          <.link
-            navigate={~p"/gallery"}
-            class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-800 transition-colors border-b border-gray-300 hover:border-gray-800 pb-0.5"
-          >
-            Gallery
-          </.link>
-          <.link
-            navigate={~p"/"}
-            class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-800 transition-colors border-b border-gray-300 hover:border-gray-800 pb-0.5"
-          >
-            ← Ingest
-          </.link>
-        </div>
-      </div>
+    <div class="min-h-screen bg-paper font-serif text-ink">
+      <Layouts.site_header active={:projects} flash={@flash} />
 
-      <div class="p-6 md:p-12 lg:p-24">
+      <div class="px-6 py-8 md:px-10">
         <%!-- Title --%>
-        <div class="mb-16 border-b-[3px] border-[#111111] pb-6 flex flex-col md:flex-row md:items-end justify-between">
+        <div class="mb-10 flex flex-col md:flex-row md:items-end justify-between">
           <div>
             <%= if @selected_project do %>
               <div class="mb-2">
-                <button
-                  phx-click="back"
-                  onclick="window.history.back()"
-                  class="font-sans text-xs uppercase tracking-widest text-gray-400 hover:text-gray-700 transition-colors"
+                <.link
+                  patch={~p"/projects"}
+                  class="font-sans text-sm text-ink-soft transition-colors hover:text-ink"
                 >
-                  ← All Projects
-                </button>
+                  ← All projects
+                </.link>
               </div>
-              <h1 class="text-5xl md:text-7xl font-black tracking-tight leading-none break-words">
-                {String.upcase(@selected_project)}
+              <h1 class="text-4xl font-black tracking-tight break-words">
+                {@selected_project}
               </h1>
-              <p class="mt-4 text-lg font-light italic text-gray-600">
+              <p class="mt-2 font-sans text-sm text-ink-soft">
                 {length(@project_photos)} photo{if length(@project_photos) != 1, do: "s"}
                 <span class="font-sans text-sm not-italic text-gray-400 ml-2">
                   ·
@@ -106,15 +88,15 @@ defmodule OrchestratorWeb.ProjectsLive do
                 </span>
               </p>
             <% else %>
-              <h1 class="text-6xl md:text-8xl font-black tracking-tight leading-none">PROJECTS.</h1>
-              <p class="mt-4 text-lg font-light italic text-gray-600">
+              <h1 class="text-4xl font-black tracking-tight">Projects</h1>
+              <p class="mt-2 font-sans text-sm text-ink-soft">
                 {length(@projects)} project{if length(@projects) != 1, do: "s"}
               </p>
             <% end %>
           </div>
           <%= unless @selected_project do %>
-            <div class="mt-4 md:mt-0 font-sans text-xs text-gray-400 uppercase tracking-widest max-w-xs text-right">
-              Assign photos to projects from the gallery hover overlay.
+            <div class="mt-4 md:mt-0 max-w-xs font-sans text-sm text-ink-soft md:text-right">
+              Hover over a photo in the gallery to add it to a project.
             </div>
           <% end %>
         </div>
@@ -123,7 +105,7 @@ defmodule OrchestratorWeb.ProjectsLive do
         <%= if is_nil(@selected_project) do %>
           <%= if @projects == [] do %>
             <div class="text-center py-24 text-gray-400 font-serif italic text-xl">
-              No projects yet.
+              <Layouts.bow class="mx-auto mb-5 h-10 w-16" /> No projects yet.
               <p class="mt-4 font-sans text-sm not-italic">
                 In the <.link navigate={~p"/gallery"} class="border-b border-gray-400">gallery</.link>,
                 hover over a photo and type a project name in the field at the bottom of the overlay.
@@ -133,7 +115,7 @@ defmodule OrchestratorWeb.ProjectsLive do
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
               <%= for proj <- @projects do %>
                 <.link navigate={~p"/projects?p=#{proj.name}"} class="group block">
-                  <div class="aspect-[4/3] overflow-hidden border border-gray-200 bg-gray-100 mb-3 relative">
+                  <div class="relative mb-3 aspect-[4/3] overflow-hidden rounded-2xl bg-gray-100">
                     <%= if proj.cover_url do %>
                       <img
                         src={proj.cover_url}
@@ -176,7 +158,7 @@ defmodule OrchestratorWeb.ProjectsLive do
           <% else %>
             <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
               <%= for photo <- @project_photos do %>
-                <div class="group relative aspect-square overflow-hidden border border-gray-200 bg-gray-50">
+                <div class="group relative aspect-square overflow-hidden rounded-xl bg-gray-100">
                   <img
                     src={photo.url}
                     alt={photo.subject || "Photo"}
@@ -187,18 +169,15 @@ defmodule OrchestratorWeb.ProjectsLive do
                   <div class="absolute top-2 right-2 flex flex-col items-end gap-1">
                     <%= if photo.preference_score != nil do %>
                       <div class={[
-                        "font-sans text-[9px] uppercase tracking-wider px-2 py-0.5 border font-bold",
-                        photo.preference_score >= 75 &&
-                          "bg-fuchsia-900/80 text-fuchsia-200 border-fuchsia-700",
-                        photo.preference_score >= 50 && photo.preference_score < 75 &&
-                          "bg-purple-900/80 text-purple-200 border-purple-700",
-                        photo.preference_score < 50 && "bg-gray-800/80 text-gray-300 border-gray-600"
+                        "rounded-full px-2.5 py-1 font-sans text-xs font-bold tabular-nums",
+                        photo.preference_score >= 70 && "bg-kuromi text-white",
+                        photo.preference_score < 70 && "bg-white/90 text-ink"
                       ]}>
                         {photo.preference_score}
                       </div>
                     <% end %>
                     <%= if photo.user_rating do %>
-                      <div class="bg-[#fcfbf9]/90 border border-gray-300 font-sans text-[9px] px-2 py-0.5 text-gray-600">
+                      <div class="rounded-full bg-white/90 px-2.5 py-1 font-sans text-xs text-ink">
                         {String.duplicate("★", photo.user_rating)}
                       </div>
                     <% end %>

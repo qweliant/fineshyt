@@ -73,7 +73,8 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
       {:error, detail} ->
         Logger.error("Local ingest failed: #{detail}")
         Phoenix.PubSub.broadcast(Orchestrator.PubSub, "photo_updates", {:import_failed, detail})
-        {:error, detail}
+        # The folder won't fix itself, so don't retry.
+        {:cancel, detail}
     end
   end
 

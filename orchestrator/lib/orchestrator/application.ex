@@ -5,6 +5,8 @@ defmodule Orchestrator.Application do
 
   use Application
 
+  require Logger
+
   @impl true
   def start(_type, _args) do
     Orchestrator.Uploads.ensure_dir!()
@@ -24,7 +26,8 @@ defmodule Orchestrator.Application do
       # Start the Finch HTTP client for sending emails
       {Finch, name: Orchestrator.Finch},
 
-      # Add Oban here!
+      # Before Oban, so recovered jobs aren't confused with newly started ones
+      %{id: :rescue_jobs, start: {__MODULE__, :rescue_interrupted_jobs, []}},
       {Oban, Application.fetch_env!(:orchestrator, Oban)},
       # Start to serve requests, typically the last entry
       OrchestratorWeb.Endpoint
@@ -34,6 +37,23 @@ defmodule Orchestrator.Application do
     # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Orchestrator.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  @doc false
+  # Only the server owns the job queue. Mix tasks boot this app too, possibly
+  # next to a running server whose jobs really are executing.
+  def rescue_interrupted_jobs do
+    if Phoenix.Endpoint.server?(:orchestrator, OrchestratorWeb.Endpoint) do
+      count = Orchestrator.ImportStatus.rescue_interrupted()
+      if count > 0, do: Logger.info("Resuming #{count} jobs interrupted when the app closed.")
+    end
+
+    :ignore
+  rescue
+    # E.g. a database that hasn't been migrated yet.
+    e ->
+      Logger.warning("Could not check for interrupted jobs: #{Exception.message(e)}")
+      :ignore
   end
 
   # Ensure the parent directory of the configured SQLite database exists.

@@ -24,6 +24,9 @@ logger = logging.getLogger("fineshyt.ai_worker")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
 LLM_MODEL = os.getenv("LLM_MODEL", "llava")
+# Long edge of the image the LLM sees. Time per photo grows with its area, and
+# subject, mood and tags don't need the 1440px the gallery shows.
+LLM_IMAGE_EDGE = int(os.getenv("LLM_IMAGE_EDGE", "768"))
 
 # ── Converted-JPEG output ─────────────────────────────────────────────────
 # Must match the orchestrator's priv/static/uploads/ so the LiveView can

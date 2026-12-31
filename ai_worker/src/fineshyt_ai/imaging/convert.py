@@ -16,10 +16,17 @@ def resize_to_long_edge(img: Image.Image, long_edge: int) -> Image.Image:
 
 
 def unique_output_path(uploads_dir: Path, stem: str) -> Path:
-    """Return a non-colliding `<stem>.jpg` path, suffixing `_N` on collision."""
+    """Reserve a non-colliding `<stem>.jpg` path, suffixing `_N` on collision.
+
+    Creates the empty file, because conversions run in parallel: two photos
+    with the same name would otherwise both see it as free.
+    """
     out = uploads_dir / f"{stem}.jpg"
     counter = 1
-    while out.exists():
-        out = uploads_dir / f"{stem}_{counter}.jpg"
-        counter += 1
-    return out
+    while True:
+        try:
+            out.touch(exist_ok=False)
+            return out
+        except FileExistsError:
+            out = uploads_dir / f"{stem}_{counter}.jpg"
+            counter += 1

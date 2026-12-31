@@ -18,14 +18,16 @@ router = APIRouter(prefix="/api/v1", tags=["Preference"])
 
 
 @router.post("/embed", response_model=EmbedResponse)
-async def embed_file(file: UploadFile = File(...)):
+def embed_file(file: UploadFile = File(...)):
     """Return a CLIP embedding for an uploaded image.
 
     Receives the image bytes as a multipart upload (the orchestrator reads
     the converted JPEG off its own uploads dir and streams it) so this
     container never needs filesystem access to resolve the path.
     """
-    data = await file.read()
+    # Sync on purpose: FastAPI runs it in a thread, so the model can't stall
+    # other requests, such as a description waiting on the LLM.
+    data = file.file.read()
     try:
         return embed_domain.embed(data, file.filename or "")
     except Exception as e:

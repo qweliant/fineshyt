@@ -92,8 +92,8 @@ defmodule Orchestrator.Workers.EmbeddingWorker do
              ) do
           {:ok, %Req.Response{status: 200, body: %{"embedding" => embedding}}} ->
             case Photos.override_curation(photo_id, %{clip_embedding: embedding}) do
-              {:ok, _photo} ->
-                enqueue_preference_followup(photo)
+              {:ok, updated} ->
+                enqueue_preference_followup(updated)
 
                 Logger.info("Embedded photo #{photo_id} (dim=#{length(embedding)})")
                 :ok

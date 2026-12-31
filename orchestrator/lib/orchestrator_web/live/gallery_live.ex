@@ -48,16 +48,21 @@ defmodule OrchestratorWeb.GalleryLive do
   # templates stay scannable.
 
   attr :strong, :boolean, default: false
-  attr :rest, :global, include: ~w(phx-click phx-value-group phx-value-kind phx-value-index phx-value-id data-confirm title)
+
+  attr :rest, :global,
+    include:
+      ~w(phx-click phx-value-group phx-value-kind phx-value-index phx-value-id data-confirm title)
+
   slot :inner_block, required: true
 
   defp ghost_btn(assigns) do
     ~H"""
     <button
       class={[
-        "font-sans uppercase tracking-[0.16em] text-[10px] font-bold px-3.5 py-2 transition-colors whitespace-nowrap cursor-pointer",
-        @strong && "border border-[#111] bg-[#111] text-[#fcfbf9] hover:opacity-80",
-        !@strong && "border border-[#d6d3cc] bg-white text-[#7a7a7a] hover:border-[#111] hover:text-[#111]"
+        "cursor-pointer whitespace-nowrap rounded-full px-4 py-2 font-sans text-sm font-semibold transition-colors",
+        @strong && "bg-kitty text-ink hover:bg-[#ff9fb6]",
+        !@strong &&
+          "border border-line bg-white text-ink-soft hover:bg-kitty-soft hover:text-ink"
       ]}
       {@rest}
     >
@@ -71,8 +76,15 @@ defmodule OrchestratorWeb.GalleryLive do
 
   defp reason_chip(assigns) do
     ~H"""
-    <div class={["inline-flex items-center gap-2.5 border border-[#d6d3cc] px-2.5 py-1.5 bg-white", @class]}>
-      <span class="w-[7px] h-[7px] rounded-full shrink-0" style={"background: #{reason_dot(@reason.type)};"}></span>
+    <div class={[
+      "inline-flex items-center gap-2.5 border border-[#d6d3cc] px-2.5 py-1.5 bg-white",
+      @class
+    ]}>
+      <span
+        class="w-[7px] h-[7px] rounded-full shrink-0"
+        style={"background: #{reason_dot(@reason.type)};"}
+      >
+      </span>
       <span class="font-sans uppercase tracking-[0.18em] text-[9px] font-semibold text-[#111] shrink-0">
         {@reason.label}
       </span>
@@ -96,7 +108,8 @@ defmodule OrchestratorWeb.GalleryLive do
         <div
           class={["absolute inset-0 h-full", @leader && "bg-[#111]", !@leader && "bg-[#d6d3cc]"]}
           style={"width: #{metric_pct(@value)}%;"}
-        ></div>
+        >
+        </div>
       </div>
       <span class={[
         "font-mono text-[11px] tabular-nums min-w-[22px] text-right",
@@ -186,6 +199,7 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:burst_keeps, %{})
       |> assign(:inspect_state, nil)
       |> assign(:match_threshold, @match_threshold)
+      |> assign(:new_photos, 0)
       |> load_photos()
 
     {:ok, socket}
@@ -237,6 +251,14 @@ defmodule OrchestratorWeb.GalleryLive do
       pages = max(1, ceil(total / Photos.page_size()))
       assign(socket, photos: Photos.list_photos(opts), total: total, pages: pages)
     end
+  end
+
+  # Background updates must not move photos under the user's cursor, where the
+  # next click would rate the wrong one. So refresh the photos on screen where
+  # they are, and let the user ask for new ones.
+  defp refresh_in_place(socket) do
+    ids = Enum.map(socket.assigns.photos, & &1.id)
+    assign(socket, :photos, Photos.list_by_ids_ordered(ids))
   end
 
   defp reload(socket, overrides) do
@@ -443,20 +465,19 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   @impl Phoenix.LiveView
+  def handle_event("show_new_photos", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:new_photos, 0)
+     |> assign(:projects, Photos.list_projects())
+     |> reload(filter: :all, sort: :newest, search: "", project_filter: nil)}
+  end
+
+  @impl Phoenix.LiveView
   def handle_event("retry_photo", %{"id" => id}, socket) do
-    case Photos.retry_failed(String.to_integer(id)) do
-      {:ok, %{file_path: fp, source: source, project: project}} ->
-        ref = System.unique_integer([:positive]) |> to_string()
-
-        Orchestrator.Workers.AiCurationWorker.new(%{
-          "file_path" => fp,
-          "ref" => ref,
-          "source" => source,
-          "project" => project
-        })
-        |> Oban.insert()
-
-        {:noreply, socket |> put_flash(:info, "Re-queued for curation.") |> load_photos()}
+    case Orchestrator.Ingest.retry(String.to_integer(id)) do
+      {:ok, _photo} ->
+        {:noreply, socket |> put_flash(:info, "Trying again.") |> refresh_in_place()}
 
       _ ->
         {:noreply, put_flash(socket, :error, "Could not retry.")}
@@ -467,26 +488,7 @@ defmodule OrchestratorWeb.GalleryLive do
   def handle_event("retry_all_failed", _params, socket) do
     failed = Photos.list_photos(filter: :failed, page: 1)
 
-    requeued =
-      Enum.count(failed, fn photo ->
-        case Photos.retry_failed(photo.id) do
-          {:ok, %{file_path: fp, source: source, project: project}} ->
-            ref = System.unique_integer([:positive]) |> to_string()
-
-            Orchestrator.Workers.AiCurationWorker.new(%{
-              "file_path" => fp,
-              "ref" => ref,
-              "source" => source,
-              "project" => project
-            })
-            |> Oban.insert()
-
-            true
-
-          {:error, _} ->
-            false
-        end
-      end)
+    requeued = Enum.count(failed, &match?({:ok, _}, Orchestrator.Ingest.retry(&1.id)))
 
     {:noreply,
      socket |> put_flash(:info, "Re-queued #{requeued} failed photos.") |> load_photos()}
@@ -728,7 +730,10 @@ defmodule OrchestratorWeb.GalleryLive do
         {:noreply,
          socket
          |> assign(:dup_groups, Photos.list_dup_groups())
-         |> put_flash(:info, "Kept original, rejected #{n} cop#{if n == 1, do: "y", else: "ies"}.")
+         |> put_flash(
+           :info,
+           "Kept original, rejected #{n} cop#{if n == 1, do: "y", else: "ies"}."
+         )
          |> load_photos()}
 
       _ ->
@@ -839,7 +844,10 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   def handle_event("set_active", %{"index" => i}, socket) do
-    {:noreply, update_inspector(socket, fn st -> %{st | prev_active: st.active, active: String.to_integer(i)} end)}
+    {:noreply,
+     update_inspector(socket, fn st ->
+       %{st | prev_active: st.active, active: String.to_integer(i)}
+     end)}
   end
 
   def handle_event("toggle_compare", %{"index" => i}, socket) do
@@ -1014,11 +1022,11 @@ defmodule OrchestratorWeb.GalleryLive do
 
   ## Messages
 
-    * `{:curation_complete, ref, metadata, basename}` — a photo finished
-      curating. Refreshes the projects list, the tag affinity profile,
-      and the current page.
-    * `{:curation_failed, ref, basename, reason}` — Oban exhausted
-      retries. Reloads the page so the Failed tab count stays fresh.
+    * `{:photo_ready, id}` — a new photo was imported. Counted, not shown,
+      until the user asks (unless the gallery is empty).
+    * `{:photo_scored, id}`, `{:curation_complete, ref, metadata, basename}`,
+      `{:curation_failed, ref, basename, reason}` — a photo got its score or
+      description, or never will. Updates the cards without moving them.
     * Anything else — ignored.
 
   ## Returns
@@ -1026,12 +1034,21 @@ defmodule OrchestratorWeb.GalleryLive do
     * `{:noreply, socket}`
   """
   @impl Phoenix.LiveView
+  def handle_info({:photo_ready, _id}, socket) do
+    if socket.assigns.photos == [] and socket.assigns.filter == :all do
+      {:noreply, load_photos(socket)}
+    else
+      {:noreply, update(socket, :new_photos, &(&1 + 1))}
+    end
+  end
+
+  def handle_info({:photo_scored, _id}, socket), do: {:noreply, refresh_in_place(socket)}
+
   def handle_info({:curation_complete, _ref, _metadata, _basename}, socket) do
     {:noreply,
      socket
      |> assign(:tag_profile, Photos.tag_affinity_profile())
-     |> assign(:projects, Photos.list_projects())
-     |> load_photos()}
+     |> refresh_in_place()}
   end
 
   def handle_info({:preference_scores_updated, _version}, socket) do
@@ -1073,8 +1090,7 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   def handle_info({:curation_failed, _ref, _basename, _reason}, socket) do
-    # Reload so failed tab count stays fresh
-    {:noreply, load_photos(socket)}
+    {:noreply, refresh_in_place(socket)}
   end
 
   def handle_info(_unhandled, socket), do: {:noreply, socket}
@@ -1148,7 +1164,7 @@ defmodule OrchestratorWeb.GalleryLive do
           text: "Sharpest of #{n} (#{ks} vs next-best #{rs})"
         }
 
-      is_integer(ks) and is_integer(rs) and ks - rs in 1..6 ->
+      is_integer(ks) and is_integer(rs) and (ks - rs) in 1..6 ->
         %{
           type: :close,
           label: "CLOSE CALL",
@@ -1225,12 +1241,17 @@ defmodule OrchestratorWeb.GalleryLive do
     stem = path |> Path.basename() |> Path.rootname()
 
     cond do
-      String.match?(stem, ~r/\s+copy(?:[\s_]\d+)?$/i) -> "copy"
-      String.match?(stem, ~r/\s*\(\d+\)$/) -> "(#{Regex.run(~r/\((\d+)\)$/, stem) |> case do
-        [_, n] -> n
-        _ -> ""
-      end})"
-      true -> "original"
+      String.match?(stem, ~r/\s+copy(?:[\s_]\d+)?$/i) ->
+        "copy"
+
+      String.match?(stem, ~r/\s*\(\d+\)$/) ->
+        "(#{Regex.run(~r/\((\d+)\)$/, stem) |> case do
+          [_, n] -> n
+          _ -> ""
+        end})"
+
+      true ->
+        "original"
     end
   end
 
@@ -1282,1148 +1303,1184 @@ defmodule OrchestratorWeb.GalleryLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <div class="min-h-screen bg-[#fcfbf9] text-[#111111] font-serif p-6 md:p-12 lg:p-24">
-      <%!-- Header --%>
-      <header class="mb-12 border-b-[3px] border-[#111111] pb-6 flex flex-col md:flex-row md:items-end justify-between">
-        <div>
-          <h1 class="text-6xl md:text-8xl font-black tracking-tight leading-none">
-            FINESHYT.
-          </h1>
-          <p class="mt-4 text-lg font-light italic text-gray-600">
-            The Archive.
-            <span class="font-sans text-sm not-italic text-gray-400">{@total} photos</span>
-          </p>
-        </div>
-        <div class="mt-6 md:mt-0 font-sans uppercase tracking-widest text-xs flex gap-6">
-          <.link
-            navigate={~p"/review"}
-            class="border-b border-[#111111] pb-0.5 hover:text-gray-500 hover:border-gray-500 transition-colors"
-          >
-            Review →
-          </.link>
-          <.link
-            navigate={~p"/projects"}
-            class="border-b border-gray-400 pb-0.5 hover:text-gray-500 hover:border-gray-500 transition-colors"
-          >
-            Projects
-          </.link>
-          <.link
-            navigate={~p"/"}
-            class="border-b border-gray-400 pb-0.5 hover:text-gray-500 hover:border-gray-500 transition-colors"
-          >
-            ← Ingest
-          </.link>
-        </div>
-      </header>
+    <div class="min-h-screen bg-paper font-serif text-ink">
+      <Layouts.site_header active={:gallery} flash={@flash} />
 
-      <%!-- Search + Sort bar (hidden on Bursts/Copies — those tabs replace the whole view) --%>
-      <div :if={@filter not in [:bursts, :copies]} class="flex flex-col sm:flex-row gap-4 mb-8">
-        <form phx-change="search" class="flex-1 relative">
-          <input
-            type="text"
-            placeholder="search subjects, mood…"
-            value={@search}
-            phx-debounce="300"
-            name="q"
-            class="w-full border border-gray-300 bg-transparent px-4 py-2.5 font-sans text-sm focus:outline-none focus:border-[#111111] placeholder-gray-300"
-          />
-          <%= if @search != "" do %>
-            <button
-              type="button"
-              phx-click="search"
-              phx-value-q=""
-              class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 font-sans text-sm"
+      <div class="px-6 py-8 md:px-10">
+        <div class="mb-6 flex items-baseline gap-3">
+          <h1 class="text-4xl font-black tracking-tight">Gallery</h1>
+          <span class="font-sans text-sm tabular-nums text-ink-soft">
+            {@total} {if @total == 1, do: "photo", else: "photos"}
+          </span>
+        </div>
+
+        <%!-- Search + Sort bar (hidden on Bursts/Copies — those tabs replace the whole view) --%>
+        <div :if={@filter not in [:bursts, :copies]} class="flex flex-col sm:flex-row gap-4 mb-8">
+          <form phx-change="search" class="flex-1 relative">
+            <input
+              type="text"
+              placeholder="Search subjects and moods"
+              value={@search}
+              phx-debounce="300"
+              name="q"
+              class="w-full rounded-full border border-line bg-white px-5 py-2.5 font-sans text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+            />
+            <%= if @search != "" do %>
+              <button
+                type="button"
+                phx-click="search"
+                phx-value-q=""
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 font-sans text-sm"
+              >
+                ×
+              </button>
+            <% end %>
+          </form>
+          <form phx-change="set_sort">
+            <select
+              name="sort"
+              class="cursor-pointer rounded-full border border-line bg-white px-5 py-2.5 font-sans text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
             >
-              ×
-            </button>
-          <% end %>
-        </form>
-        <form phx-change="set_sort">
-          <select
-            name="sort"
-            class="border border-gray-300 bg-[#fcfbf9] px-4 py-2.5 font-sans text-xs uppercase tracking-widest focus:outline-none focus:border-[#111111] cursor-pointer"
-          >
-            <option value="vibe_desc" selected={@sort == :vibe_desc}>Vibe ↓</option>
-            <option value="newest" selected={@sort == :newest}>Newest</option>
-            <option value="preference_desc" selected={@sort == :preference_desc}>Preference ↓</option>
-            <option value="preference_asc" selected={@sort == :preference_asc}>Preference ↑</option>
-            <option value="rating_desc" selected={@sort == :rating_desc}>Rating ↓</option>
-          </select>
-        </form>
-      </div>
+              <option value="vibe_desc" selected={@sort == :vibe_desc}>Vibe ↓</option>
+              <option value="newest" selected={@sort == :newest}>Newest</option>
+              <option value="preference_desc" selected={@sort == :preference_desc}>
+                Preference ↓
+              </option>
+              <option value="preference_asc" selected={@sort == :preference_asc}>Preference ↑</option>
+              <option value="rating_desc" selected={@sort == :rating_desc}>Rating ↓</option>
+            </select>
+          </form>
+        </div>
 
-      <%!-- Filter Tabs --%>
-      <div class="flex gap-0 mb-4 border-b border-gray-200 overflow-x-auto">
-        <%= for {label, value} <- [
+        <%!-- Filter Tabs --%>
+        <div class="mb-5 flex gap-1.5 overflow-x-auto pb-1">
+          <%= for {label, value} <- [
           {"All", :all},
-          {"For Projects", :for_projects},
-          {"Match ✓", :match}, {"No Match ✗", :no_match},
+          {"For projects", :for_projects},
+          {"Match", :match}, {"No match", :no_match},
           {"Rated", :rated}, {"Unrated", :unrated},
           {"Bursts", :bursts},
           {"Copies", :copies},
-          {"Rejected", :rejected}, {"Failed", :failed}
+          {"Rejected", :rejected}, {"No description", :failed}
         ] do %>
-          <button
-            phx-click="set_filter"
-            phx-value-filter={value}
-            class={[
-              "font-sans uppercase tracking-widest text-xs px-5 py-3 border-b-2 transition-colors whitespace-nowrap shrink-0",
-              (@filter == value and value in [:failed, :rejected]) && "border-red-600 text-red-600",
-              (@filter == value and value not in [:failed, :rejected]) &&
-                "border-[#111111] text-[#111111]",
-              (@filter != value and value in [:failed, :rejected]) &&
-                "border-transparent text-red-300 hover:text-red-500",
-              (@filter != value and value not in [:failed, :rejected]) &&
-                "border-transparent text-gray-400 hover:text-gray-600"
-            ]}
-          >
-            {label}
-          </button>
-        <% end %>
-      </div>
-
-      <%!-- Rejected tab actions --%>
-      <%= if @filter == :rejected and @total > 0 do %>
-        <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
-          <p class="font-sans text-xs text-red-600 flex-1">
-            {@total} photo{if @total != 1, do: "s"} in trash. Click
-            <span class="font-bold">restore</span>
-            to bring one back, or <span class="font-bold">empty trash</span>
-            to hard-delete the files.
-          </p>
-          <button
-            phx-click="empty_trash"
-            data-confirm={"Hard-delete all #{@total} rejected photos? This removes the files from disk."}
-            class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
-          >
-            Empty Trash
-          </button>
-        </div>
-      <% end %>
-
-      <%!-- Failed tab actions --%>
-      <%= if @filter == :failed and @total > 0 do %>
-        <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
-          <p class="font-sans text-xs text-red-600 flex-1">
-            {@total} photo{if @total != 1, do: "s"} failed AI curation (timeout or service error).
-          </p>
-          <button
-            phx-click="retry_all_failed"
-            data-confirm="Re-queue all #{@total} failed photos?"
-            class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
-          >
-            Retry All
-          </button>
-        </div>
-      <% end %>
-
-      <%!-- Survey layer: shared Bursts/Copies browse view (Direction B) --%>
-      <%= if @filter in [:bursts, :copies] do %>
-        <% kind = if @filter == :copies, do: :copy, else: :burst %>
-        <% groups = if kind == :copy, do: @dup_groups, else: @burst_groups %>
-        <% detect_event = if kind == :copy, do: "detect_copies", else: "detect_bursts" %>
-        <% keep_all_event = if kind == :copy, do: "keep_best_all_dup", else: "keep_best_all" %>
-
-        <%!-- Group toolbar --%>
-        <div class="flex items-center gap-4 py-3.5 border-b border-[#e7e5e0] mb-6 flex-wrap">
-          <span class="font-sans uppercase tracking-[0.2em] text-[10.5px] font-semibold text-[#111] shrink-0">
-            <%= length(groups) %> {word_for(kind) |> String.downcase()}<%= if length(groups) == 1, do: "", else: "s" %> to resolve
-          </span>
-          <span class="font-serif italic text-[13px] text-[#7a7a7a] flex-1 min-w-[200px]">
-            <%= if kind == :copy do %>
-              Filename duplicates — keep the original, drop the copies.
-            <% else %>
-              Near-identical frames — keep the sharpest, drop the rest.
-            <% end %>
-          </span>
-          <.ghost_btn phx-click={detect_event}>
-            <%= if kind == :copy, do: "Re-scan duplicates", else: "Detect bursts" %>
-          </.ghost_btn>
-          <%= if groups != [] do %>
-            <.ghost_btn strong phx-click={keep_all_event}>
-              Keep best — all
-            </.ghost_btn>
+            <button
+              phx-click="set_filter"
+              phx-value-filter={value}
+              class={[
+                "shrink-0 whitespace-nowrap rounded-full px-4 py-2 font-sans text-sm transition-colors",
+                @filter == value && "bg-kitty font-semibold text-ink",
+                @filter != value && "text-ink-soft hover:bg-kitty-soft hover:text-ink"
+              ]}
+            >
+              {label}
+            </button>
           <% end %>
         </div>
 
-        <%= if groups == [] do %>
-          <div class="text-center py-20 text-[#a8a8a8] font-serif italic text-lg">
-            <%= if kind == :copy do %>
-              No filename-copy groups detected yet — click
-              <span class="font-bold not-italic">Re-scan duplicates</span>
-              to find photos that share a name modulo
-              <code class="font-mono not-italic text-[12px]">copy</code>
-              / <code class="font-mono not-italic text-[12px]">(N)</code> suffixes.
-            <% else %>
-              No burst groups detected yet — click
-              <span class="font-bold not-italic">Detect bursts</span>
-              to scan for visually similar photo sequences.
-            <% end %>
+        <%!-- Rejected tab actions --%>
+        <%= if @filter == :rejected and @total > 0 do %>
+          <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
+            <p class="font-sans text-xs text-red-600 flex-1">
+              {@total} photo{if @total != 1, do: "s"} in trash. Click
+              <span class="font-bold">restore</span>
+              to bring one back, or <span class="font-bold">empty trash</span>
+              to hard-delete the files.
+            </p>
+            <button
+              phx-click="empty_trash"
+              data-confirm={"Hard-delete all #{@total} rejected photos? This removes the files from disk."}
+              class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
+            >
+              Empty Trash
+            </button>
           </div>
         <% end %>
 
-        <%= for {group_id, photos} <- groups do %>
-          <% [keeper | _] = photos %>
-          <% n = length(photos) %>
-          <% leaders = metric_leaders(photos) %>
-          <% reason = survey_reason(kind, photos) %>
-          <% visible = Enum.take(photos, 3) %>
-          <% overflow? = n > 3 %>
-          <% hidden_photos = if overflow?, do: Enum.drop(photos, 3), else: [] %>
-          <% keeper_idx = Enum.find_index(photos, &(&1.id == keeper.id)) %>
-          <% keeper_hidden? = is_integer(keeper_idx) and keeper_idx >= 3 %>
-          <% dismiss_event = if kind == :copy, do: "dismiss_dup", else: "dismiss_burst" %>
-          <% group_keeps = if kind == :burst, do: Map.get(@burst_keeps, group_id, MapSet.new()), else: MapSet.new() %>
-          <% has_selection? = kind == :burst and MapSet.size(group_keeps) > 0 %>
-          <% keep_best_event =
-            cond do
-              has_selection? -> "resolve_burst_group"
-              kind == :copy -> "keep_best_dup"
-              true -> "keep_best"
-            end %>
+        <%!-- Failed tab actions --%>
+        <%= if @filter == :failed and @total > 0 do %>
+          <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
+            <p class="font-sans text-xs text-red-600 flex-1">
+              {@total} photo{if @total != 1, do: "s"} couldn't be described. You can still rate them.
+            </p>
+            <button
+              phx-click="retry_all_failed"
+              data-confirm="Re-queue all #{@total} failed photos?"
+              class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
+            >
+              Retry All
+            </button>
+          </div>
+        <% end %>
 
-          <div class="mb-10">
-            <%!-- Group header --%>
-            <div class="flex items-center gap-3.5 flex-wrap mb-3">
-              <span class="font-sans font-black text-[15px] tracking-tight whitespace-nowrap">
-                {String.upcase(word_for(kind))} {String.pad_leading("#{group_id}", 2, "0")}
-              </span>
-              <span class="font-mono text-[11px] text-[#a8a8a8]">
-                {n} frames · {format_group_date(keeper.captured_at)}
-              </span>
-              <.reason_chip reason={reason} />
-              <div class="flex-1"></div>
-              <.ghost_btn phx-click={dismiss_event} phx-value-group={group_id}>
-                <%= if kind == :copy, do: "Not duplicates", else: "Not a burst" %>
+        <%!-- Survey layer: shared Bursts/Copies browse view (Direction B) --%>
+        <%= if @filter in [:bursts, :copies] do %>
+          <% kind = if @filter == :copies, do: :copy, else: :burst %>
+          <% groups = if kind == :copy, do: @dup_groups, else: @burst_groups %>
+          <% detect_event = if kind == :copy, do: "detect_copies", else: "detect_bursts" %>
+          <% keep_all_event = if kind == :copy, do: "keep_best_all_dup", else: "keep_best_all" %>
+
+          <%!-- Group toolbar --%>
+          <div class="flex items-center gap-4 py-3.5 border-b border-[#e7e5e0] mb-6 flex-wrap">
+            <span class="font-sans uppercase tracking-[0.2em] text-[10.5px] font-semibold text-[#111] shrink-0">
+              {length(groups)} {word_for(kind) |> String.downcase()}{if length(groups) == 1,
+                do: "",
+                else: "s"} to resolve
+            </span>
+            <span class="font-serif italic text-[13px] text-[#7a7a7a] flex-1 min-w-[200px]">
+              <%= if kind == :copy do %>
+                Filename duplicates — keep the original, drop the copies.
+              <% else %>
+                Near-identical frames — keep the sharpest, drop the rest.
+              <% end %>
+            </span>
+            <.ghost_btn phx-click={detect_event}>
+              {if kind == :copy, do: "Re-scan duplicates", else: "Detect bursts"}
+            </.ghost_btn>
+            <%= if groups != [] do %>
+              <.ghost_btn strong phx-click={keep_all_event}>
+                Keep best — all
               </.ghost_btn>
-              <.ghost_btn strong phx-click={keep_best_event} phx-value-group={group_id}>
-                <%= if has_selection? do %>
-                  Resolve · keep {MapSet.size(group_keeps)} ✓
-                <% else %>
-                  Keep suggested ✓
-                <% end %>
-              </.ghost_btn>
+            <% end %>
+          </div>
+
+          <%= if groups == [] do %>
+            <div class="text-center py-20 text-[#a8a8a8] font-serif italic text-lg">
+              <%= if kind == :copy do %>
+                No filename-copy groups detected yet — click
+                <span class="font-bold not-italic">Re-scan duplicates</span>
+                to find photos that share a name modulo
+                <code class="font-mono not-italic text-[12px]">copy</code>
+                / <code class="font-mono not-italic text-[12px]">(N)</code>
+                suffixes.
+              <% else %>
+                No burst groups detected yet — click
+                <span class="font-bold not-italic">Detect bursts</span>
+                to scan for visually similar photo sequences.
+              <% end %>
             </div>
+          <% end %>
 
-            <%!-- Frame grid --%>
-            <div class="grid gap-4 items-stretch" style={grid_template(n, overflow?)}>
-              <%= for {photo, i} <- Enum.with_index(visible) do %>
-                <% kept? =
-                  cond do
-                    has_selection? -> MapSet.member?(group_keeps, photo.id)
-                    true -> photo.id == keeper.id
-                  end %>
-                <div class="flex flex-col">
-                  <%!-- Tile (image + caption) --%>
-                  <div
-                    phx-click="open_inspector"
-                    phx-value-group={group_id}
-                    phx-value-kind={if kind == :copy, do: "copy", else: "burst"}
-                    phx-value-index={i}
-                    title="Click to inspect"
-                    class={[
-                      "relative bg-[#0f0f0f] cursor-zoom-in border",
-                      kept? && "border-[#16966a] outline outline-2 outline-[#16966a] -outline-offset-1",
-                      !kept? && "border-[#d6d3cc]"
-                    ]}
-                    style="aspect-ratio: 3 / 2;"
-                  >
-                    <img
-                      src={photo.url}
-                      draggable="false"
-                      class="w-full h-full object-cover"
-                      loading="lazy"
-                    />
-                    <span class="absolute top-2 left-2 font-mono text-[11px] text-white bg-black/55 px-1.5 py-px">
-                      {i + 1}
-                    </span>
-                    <span class="absolute top-2 right-2 font-sans uppercase tracking-[0.12em] text-[9px] font-bold px-2 py-[5px] border border-white/55 bg-[#111]/70 text-white opacity-90">
-                      ⊕ Inspect
-                    </span>
-                    <%!-- Bottom caption --%>
-                    <div class="absolute bottom-0 left-0 right-0 px-2.5 py-2 flex justify-between items-end gap-2"
-                         style="background: linear-gradient(transparent, rgba(0,0,0,0.72));">
-                      <span class="flex items-center gap-1.5 min-w-0">
-                        <%= if kept? do %>
-                          <span class="shrink-0 font-sans font-bold text-[8.5px] tracking-[0.18em] text-white bg-[#0f7d55] px-1.5 py-px">
-                            ✓ KEEP
-                          </span>
-                        <% end %>
-                        <%= if kind == :copy do %>
-                          <% tag = copy_tag(photo.file_path) %>
-                          <span class={[
-                            "shrink-0 font-sans font-bold text-[8.5px] tracking-[0.16em] text-white px-1.5 py-px",
-                            tag == "original" && "bg-[#0f7d55]",
-                            tag != "original" && "bg-white/20"
-                          ]}>
-                            {String.upcase(tag)}
-                          </span>
-                        <% end %>
-                        <span class="font-mono text-[10px] text-white truncate" style="text-shadow: 0 1px 2px #000;">
-                          {Path.basename(photo.file_path)}
-                        </span>
+          <%= for {group_id, photos} <- groups do %>
+            <% [keeper | _] = photos %>
+            <% n = length(photos) %>
+            <% leaders = metric_leaders(photos) %>
+            <% reason = survey_reason(kind, photos) %>
+            <% visible = Enum.take(photos, 3) %>
+            <% overflow? = n > 3 %>
+            <% hidden_photos = if overflow?, do: Enum.drop(photos, 3), else: [] %>
+            <% keeper_idx = Enum.find_index(photos, &(&1.id == keeper.id)) %>
+            <% keeper_hidden? = is_integer(keeper_idx) and keeper_idx >= 3 %>
+            <% dismiss_event = if kind == :copy, do: "dismiss_dup", else: "dismiss_burst" %>
+            <% group_keeps =
+              if kind == :burst, do: Map.get(@burst_keeps, group_id, MapSet.new()), else: MapSet.new() %>
+            <% has_selection? = kind == :burst and MapSet.size(group_keeps) > 0 %>
+            <% keep_best_event =
+              cond do
+                has_selection? -> "resolve_burst_group"
+                kind == :copy -> "keep_best_dup"
+                true -> "keep_best"
+              end %>
+
+            <div class="mb-10">
+              <%!-- Group header --%>
+              <div class="flex items-center gap-3.5 flex-wrap mb-3">
+                <span class="font-sans font-black text-[15px] tracking-tight whitespace-nowrap">
+                  {String.upcase(word_for(kind))} {String.pad_leading("#{group_id}", 2, "0")}
+                </span>
+                <span class="font-mono text-[11px] text-[#a8a8a8]">
+                  {n} frames · {format_group_date(keeper.captured_at)}
+                </span>
+                <.reason_chip reason={reason} />
+                <div class="flex-1"></div>
+                <.ghost_btn phx-click={dismiss_event} phx-value-group={group_id}>
+                  {if kind == :copy, do: "Not duplicates", else: "Not a burst"}
+                </.ghost_btn>
+                <.ghost_btn strong phx-click={keep_best_event} phx-value-group={group_id}>
+                  <%= if has_selection? do %>
+                    Resolve · keep {MapSet.size(group_keeps)} ✓
+                  <% else %>
+                    Keep suggested ✓
+                  <% end %>
+                </.ghost_btn>
+              </div>
+
+              <%!-- Frame grid --%>
+              <div class="grid gap-4 items-stretch" style={grid_template(n, overflow?)}>
+                <%= for {photo, i} <- Enum.with_index(visible) do %>
+                  <% kept? =
+                    cond do
+                      has_selection? -> MapSet.member?(group_keeps, photo.id)
+                      true -> photo.id == keeper.id
+                    end %>
+                  <div class="flex flex-col">
+                    <%!-- Tile (image + caption) --%>
+                    <div
+                      phx-click="open_inspector"
+                      phx-value-group={group_id}
+                      phx-value-kind={if kind == :copy, do: "copy", else: "burst"}
+                      phx-value-index={i}
+                      title="Click to inspect"
+                      class={[
+                        "relative bg-[#0f0f0f] cursor-zoom-in border",
+                        kept? &&
+                          "border-[#16966a] outline outline-2 outline-[#16966a] -outline-offset-1",
+                        !kept? && "border-[#d6d3cc]"
+                      ]}
+                      style="aspect-ratio: 3 / 2;"
+                    >
+                      <img
+                        src={photo.url}
+                        draggable="false"
+                        class="w-full h-full object-cover"
+                        loading="lazy"
+                      />
+                      <span class="absolute top-2 left-2 font-mono text-[11px] text-white bg-black/55 px-1.5 py-px">
+                        {i + 1}
                       </span>
-                      <%= if photo.user_rating do %>
-                        <span class="text-white text-[11px] leading-none tracking-[1px] shrink-0">
-                          {String.duplicate("★", photo.user_rating)}{String.duplicate("☆", 5 - photo.user_rating)}
+                      <span class="absolute top-2 right-2 font-sans uppercase tracking-[0.12em] text-[9px] font-bold px-2 py-[5px] border border-white/55 bg-[#111]/70 text-white opacity-90">
+                        ⊕ Inspect
+                      </span>
+                      <%!-- Bottom caption --%>
+                      <div
+                        class="absolute bottom-0 left-0 right-0 px-2.5 py-2 flex justify-between items-end gap-2"
+                        style="background: linear-gradient(transparent, rgba(0,0,0,0.72));"
+                      >
+                        <span class="flex items-center gap-1.5 min-w-0">
+                          <%= if kept? do %>
+                            <span class="shrink-0 font-sans font-bold text-[8.5px] tracking-[0.18em] text-white bg-[#0f7d55] px-1.5 py-px">
+                              ✓ KEEP
+                            </span>
+                          <% end %>
+                          <%= if kind == :copy do %>
+                            <% tag = copy_tag(photo.file_path) %>
+                            <span class={[
+                              "shrink-0 font-sans font-bold text-[8.5px] tracking-[0.16em] text-white px-1.5 py-px",
+                              tag == "original" && "bg-[#0f7d55]",
+                              tag != "original" && "bg-white/20"
+                            ]}>
+                              {String.upcase(tag)}
+                            </span>
+                          <% end %>
+                          <span
+                            class="font-mono text-[10px] text-white truncate"
+                            style="text-shadow: 0 1px 2px #000;"
+                          >
+                            {Path.basename(photo.file_path)}
+                          </span>
                         </span>
-                      <% end %>
+                        <%= if photo.user_rating do %>
+                          <span class="text-white text-[11px] leading-none tracking-[1px] shrink-0">
+                            {String.duplicate("★", photo.user_rating)}{String.duplicate(
+                              "☆",
+                              5 - photo.user_rating
+                            )}
+                          </span>
+                        <% end %>
+                      </div>
                     </div>
-                  </div>
 
-                  <%!-- Stat footer (4 metrics) --%>
-                  <div class="flex gap-3 flex-wrap py-2.5 border-b border-[#e7e5e0]">
-                    <%= for {key, label, value} <- [
+                    <%!-- Stat footer (4 metrics) --%>
+                    <div class="flex gap-3 flex-wrap py-2.5 border-b border-[#e7e5e0]">
+                      <%= for {key, label, value} <- [
                       {:sharp, "Sharp", photo.sharpness_score},
                       {:exp, "Expo", photo.exposure_score},
                       {:tech, "Tech", photo.technical_score},
                       {:pref, "Pref", photo.preference_score}
                     ] do %>
-                      <% lead? = Map.get(leaders, key) == i %>
-                      <div class="flex flex-col gap-1">
-                        <span class={[
-                          "font-sans uppercase tracking-[0.2em] text-[8px] font-semibold",
-                          lead? && "text-[#111]",
-                          !lead? && "text-[#a8a8a8]"
-                        ]}>
-                          {label}<%= if lead?, do: " ▸", else: "" %>
-                        </span>
-                        <.metric_bar value={value} leader={lead?} />
-                      </div>
-                    <% end %>
-                  </div>
-
-                  <%!-- Action bar (always-visible keep/reject) --%>
-                  <div class="flex items-center gap-2 mt-2.5">
-                    <div class="flex-1">
-                      <.action_bar photo_id={photo.id} keep_active={kept?} size="sm" />
-                    </div>
-                    <span class="font-mono text-[10px] text-[#a8a8a8] shrink-0">
-                      {format_capture_time(photo.captured_at)}
-                    </span>
-                  </div>
-                </div>
-              <% end %>
-
-              <%!-- MoreCell — overflow tile for groups with >3 frames --%>
-              <%= if overflow? do %>
-                <% preview = if keeper_hidden?, do: keeper, else: hd(hidden_photos) %>
-                <% inspect_index = if keeper_hidden?, do: keeper_idx, else: 3 %>
-                <button
-                  phx-click="open_inspector"
-                  phx-value-group={group_id}
-                  phx-value-kind={if kind == :copy, do: "copy", else: "burst"}
-                  phx-value-index={inspect_index}
-                  title="Inspect all frames"
-                  class="flex flex-col p-0 border-0 bg-transparent cursor-pointer text-left"
-                >
-                  <div class="relative bg-[#0f0f0f] border border-dashed border-[#d6d3cc] overflow-hidden" style="aspect-ratio: 3 / 2;">
-                    <img src={preview.url} draggable="false" class="w-full h-full object-cover opacity-50" />
-                    <div class="absolute inset-0 bg-[#111]/45"></div>
-                    <div class="absolute top-2 left-0 right-0 text-center font-serif font-bold text-[40px] text-white leading-none"
-                         style="text-shadow: 0 2px 8px rgba(0,0,0,0.5);">
-                      +{length(hidden_photos)}
-                    </div>
-                    <div class="absolute left-0 right-0 bottom-3 flex flex-col items-center gap-0">
-                      <span class="font-sans uppercase tracking-[0.22em] text-[9.5px] font-semibold text-white">
-                        more frame<%= if length(hidden_photos) == 1, do: "", else: "s" %>
-                      </span>
-                      <%= if keeper_hidden? do %>
-                        <span class="mt-1.5 font-sans font-bold text-[8.5px] tracking-[0.16em] text-white bg-[#0f7d55] px-1.5 py-px">
-                          ✓ KEEPER INSIDE
-                        </span>
+                        <% lead? = Map.get(leaders, key) == i %>
+                        <div class="flex flex-col gap-1">
+                          <span class={[
+                            "font-sans uppercase tracking-[0.2em] text-[8px] font-semibold",
+                            lead? && "text-[#111]",
+                            !lead? && "text-[#a8a8a8]"
+                          ]}>
+                            {label}{if lead?, do: " ▸", else: ""}
+                          </span>
+                          <.metric_bar value={value} leader={lead?} />
+                        </div>
                       <% end %>
                     </div>
-                  </div>
-                  <span class="block text-center font-sans uppercase tracking-[0.16em] text-[10px] font-bold text-[#111] py-2.5 border-b border-[#e7e5e0]">
-                    ⊕ Inspect all
-                  </span>
-                </button>
-              <% end %>
-            </div>
-          </div>
-        <% end %>
-      <% end %>
 
-      <%!-- Project filter (suppressed on Bursts/Copies) --%>
-      <%= if @projects != [] and @filter not in [:bursts, :copies] do %>
-        <div class="flex items-center gap-2 mb-8 flex-wrap">
-          <span class="font-sans text-[9px] uppercase tracking-widest text-gray-400 shrink-0">
-            Project
-          </span>
-          <button
-            phx-click="set_project_filter"
-            phx-value-project=""
-            class={[
-              "font-sans text-[10px] uppercase tracking-wider px-3 py-1 border transition-colors",
-              is_nil(@project_filter) && "border-[#111111] text-[#111111]",
-              !is_nil(@project_filter) &&
-                "border-gray-200 text-gray-400 hover:border-gray-500 hover:text-gray-700"
-            ]}
-          >
-            all
-          </button>
-          <%= for proj <- @projects do %>
+                    <%!-- Action bar (always-visible keep/reject) --%>
+                    <div class="flex items-center gap-2 mt-2.5">
+                      <div class="flex-1">
+                        <.action_bar photo_id={photo.id} keep_active={kept?} size="sm" />
+                      </div>
+                      <span class="font-mono text-[10px] text-[#a8a8a8] shrink-0">
+                        {format_capture_time(photo.captured_at)}
+                      </span>
+                    </div>
+                  </div>
+                <% end %>
+
+                <%!-- MoreCell — overflow tile for groups with >3 frames --%>
+                <%= if overflow? do %>
+                  <% preview = if keeper_hidden?, do: keeper, else: hd(hidden_photos) %>
+                  <% inspect_index = if keeper_hidden?, do: keeper_idx, else: 3 %>
+                  <button
+                    phx-click="open_inspector"
+                    phx-value-group={group_id}
+                    phx-value-kind={if kind == :copy, do: "copy", else: "burst"}
+                    phx-value-index={inspect_index}
+                    title="Inspect all frames"
+                    class="flex flex-col p-0 border-0 bg-transparent cursor-pointer text-left"
+                  >
+                    <div
+                      class="relative bg-[#0f0f0f] border border-dashed border-[#d6d3cc] overflow-hidden"
+                      style="aspect-ratio: 3 / 2;"
+                    >
+                      <img
+                        src={preview.url}
+                        draggable="false"
+                        class="w-full h-full object-cover opacity-50"
+                      />
+                      <div class="absolute inset-0 bg-[#111]/45"></div>
+                      <div
+                        class="absolute top-2 left-0 right-0 text-center font-serif font-bold text-[40px] text-white leading-none"
+                        style="text-shadow: 0 2px 8px rgba(0,0,0,0.5);"
+                      >
+                        +{length(hidden_photos)}
+                      </div>
+                      <div class="absolute left-0 right-0 bottom-3 flex flex-col items-center gap-0">
+                        <span class="font-sans uppercase tracking-[0.22em] text-[9.5px] font-semibold text-white">
+                          more frame{if length(hidden_photos) == 1, do: "", else: "s"}
+                        </span>
+                        <%= if keeper_hidden? do %>
+                          <span class="mt-1.5 font-sans font-bold text-[8.5px] tracking-[0.16em] text-white bg-[#0f7d55] px-1.5 py-px">
+                            ✓ KEEPER INSIDE
+                          </span>
+                        <% end %>
+                      </div>
+                    </div>
+                    <span class="block text-center font-sans uppercase tracking-[0.16em] text-[10px] font-bold text-[#111] py-2.5 border-b border-[#e7e5e0]">
+                      ⊕ Inspect all
+                    </span>
+                  </button>
+                <% end %>
+              </div>
+            </div>
+          <% end %>
+        <% end %>
+
+        <%!-- Project filter (suppressed on Bursts/Copies) --%>
+        <%= if @projects != [] and @filter not in [:bursts, :copies] do %>
+          <div class="flex items-center gap-2 mb-6 flex-wrap">
+            <span class="mr-1 shrink-0 font-sans text-sm text-ink-soft">
+              Project
+            </span>
             <button
               phx-click="set_project_filter"
-              phx-value-project={proj}
+              phx-value-project=""
               class={[
-                "font-mono text-[10px] px-3 py-1 border transition-colors",
-                @project_filter == proj && "border-[#111111] text-[#111111]",
-                @project_filter != proj &&
-                  "border-gray-200 text-gray-400 hover:border-gray-500 hover:text-gray-700"
+                "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
+                is_nil(@project_filter) && "bg-cinna font-semibold text-ink",
+                !is_nil(@project_filter) &&
+                  "bg-cinna-soft text-ink hover:bg-cinna/50"
               ]}
             >
-              {proj}
+              All
             </button>
-          <% end %>
-        </div>
-      <% end %>
-
-      <%!-- Selection toolbar (sticky-feeling, only when there's a selection) --%>
-      <%= if MapSet.size(@selected) > 0 do %>
-        <div class="sticky top-2 z-10 mb-4 flex flex-col md:flex-row md:items-center gap-3 p-3 border-2 border-[#111111] bg-[#fcfbf9] shadow-sm">
-          <p class="font-sans text-xs uppercase tracking-widest text-[#111111] shrink-0">
-            {MapSet.size(@selected)} selected
-          </p>
-
-          <div class="flex items-center gap-1 flex-wrap">
             <%= for proj <- @projects do %>
               <button
-                phx-click="bulk_assign_project"
-                phx-value-name={proj}
-                class="font-mono text-[10px] px-2 py-1 border border-gray-300 text-gray-700 hover:border-[#111111] hover:text-[#111111] transition-colors"
+                phx-click="set_project_filter"
+                phx-value-project={proj}
+                class={[
+                  "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
+                  @project_filter == proj && "bg-cinna font-semibold text-ink",
+                  @project_filter != proj &&
+                    "bg-cinna-soft text-ink hover:bg-cinna/50"
+                ]}
               >
                 {proj}
               </button>
             <% end %>
           </div>
+        <% end %>
 
-          <form phx-submit="bulk_assign_input" class="flex gap-1 flex-1 min-w-[180px]">
-            <input
-              type="text"
-              name="value"
-              value={@bulk_project}
-              phx-change="bulk_project_input"
-              phx-debounce="200"
-              placeholder="new project name…"
-              class="flex-1 bg-transparent border border-gray-300 focus:border-[#111111] px-2 py-1 font-mono text-xs text-[#111111] placeholder-gray-400 focus:outline-none"
-            />
-            <button
-              type="submit"
-              class="font-sans text-[10px] uppercase tracking-widest text-gray-700 border border-gray-300 hover:border-[#111111] hover:text-[#111111] px-2 py-1 transition-colors"
-            >
-              Assign
-            </button>
-          </form>
+        <%!-- Selection toolbar (sticky-feeling, only when there's a selection) --%>
+        <%= if MapSet.size(@selected) > 0 do %>
+          <div class="sticky top-20 z-30 mb-4 flex flex-col md:flex-row md:items-center gap-3 rounded-2xl border border-line bg-white p-3 shadow-lg shadow-ink/10">
+            <p class="shrink-0 px-2 font-sans text-sm font-semibold text-ink">
+              {MapSet.size(@selected)} selected
+            </p>
 
-          <button
-            phx-click="bulk_reject"
-            data-confirm={"Reject #{MapSet.size(@selected)} photos? (reversible)"}
-            class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 hover:border-red-600 px-3 py-1 transition-colors shrink-0"
-          >
-            Reject
-          </button>
-          <button
-            phx-click="select_all"
-            class="font-sans text-[10px] uppercase tracking-widest text-gray-500 border border-gray-300 hover:border-gray-700 hover:text-gray-700 px-3 py-1 transition-colors shrink-0"
-          >
-            Select page
-          </button>
-          <button
-            phx-click="clear_selection"
-            class="font-sans text-[10px] uppercase tracking-widest text-gray-500 hover:text-[#111111] transition-colors shrink-0"
-          >
-            Clear
-          </button>
-        </div>
-      <% end %>
-
-      <%= if @filter not in [:bursts, :copies] do %>
-        <%!-- Keyboard hint --%>
-        <p class="mb-4 font-sans text-[9px] uppercase tracking-widest text-gray-300">
-          Click a photo, then: <span class="text-gray-400">1–5</span>
-          rate · <span class="text-gray-400">p</span>
-          pick · <span class="text-gray-400">x</span>
-          reject · <span class="text-gray-400">m</span>
-          select · or use <.link navigate={~p"/review"} class="text-gray-500 underline">Review</.link>
-          for single-image culling
-        </p>
-
-        <%!-- Gallery Grid --%>
-        <%= if @photos == [] do %>
-          <div class="text-center py-24 text-gray-400 font-serif italic text-xl">
-            <%= cond do %>
-              <% @total == 0 -> %>
-                No photos yet.
-                <.link navigate={~p"/"} class="border-b border-gray-400">
-                  Ingest from a directory.
-                </.link>
-              <% @search != "" -> %>
-                No photos match "{@search}".
-              <% true -> %>
-                No photos match this filter.
-            <% end %>
-          </div>
-        <% else %>
-          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-            <%= for photo <- @photos do %>
-              <% vibe = Photos.vibe_score(photo, @tag_profile) %>
-              <% selected? = MapSet.member?(@selected, photo.id) %>
-              <div
-                class={[
-                  "group relative aspect-square overflow-hidden border bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-1",
-                  selected? && "border-[#111111] ring-2 ring-[#111111]",
-                  !selected? && "border-gray-200 focus:ring-[#111111]"
-                ]}
-                tabindex="0"
-                phx-keydown="photo_keydown"
-                phx-value-id={photo.id}
-              >
-                <%!-- Selection checkbox (bottom-left, out of the way of hover overlay's delete + top-right badges) --%>
+            <div class="flex items-center gap-1 flex-wrap">
+              <%= for proj <- @projects do %>
                 <button
-                  phx-click="toggle_select"
-                  phx-value-id={photo.id}
-                  title="select (m)"
-                  class={[
-                    "absolute bottom-2 left-2 z-20 w-6 h-6 flex items-center justify-center font-sans text-sm font-bold transition-all",
-                    selected? && "bg-[#111111] text-[#fcfbf9] border-2 border-[#111111]",
-                    !selected? &&
-                      "bg-[#fcfbf9]/90 text-transparent border-2 border-gray-300 opacity-0 group-hover:opacity-100 hover:border-[#111111] hover:text-gray-500"
-                  ]}
+                  phx-click="bulk_assign_project"
+                  phx-value-name={proj}
+                  class="rounded-full bg-cinna-soft px-3 py-1.5 font-sans text-xs text-ink hover:bg-cinna/50 transition-colors"
                 >
-                  ✓
-                </button>
-                <%= if photo.url do %>
-                  <img
-                    src={photo.url}
-                    alt={photo.subject || "Photo"}
-                    class="object-cover w-full h-full transition-transform duration-500 group-hover:scale-105"
-                  />
-                <% else %>
-                  <div class="w-full h-full flex flex-col items-center justify-center gap-2 bg-gray-100">
-                    <span class="text-red-400 font-sans text-lg">✗</span>
-                    <span class="font-mono text-[9px] text-gray-400 text-center px-2 leading-snug truncate w-full text-center">
-                      {Path.basename(photo.file_path || "")}
-                    </span>
-                  </div>
-                <% end %>
-
-                <%!-- Primary score — top-left --%>
-                <% primary = vibe || photo.preference_score %>
-                <%= if primary do %>
-                  <div class={[
-                    "absolute top-2 left-2 font-sans text-[11px] font-bold tabular-nums px-2 py-1",
-                    primary >= 70 && "bg-[#111111] text-[#fcfbf9]",
-                    (primary >= 40 and primary < 70) &&
-                      "bg-[#fcfbf9]/90 text-gray-600 border border-gray-300",
-                    primary < 40 && "bg-[#fcfbf9]/70 text-gray-400 border border-gray-200"
-                  ]}>
-                    {primary}
-                  </div>
-                <% end %>
-
-                <%!-- Match status + project — top-right --%>
-                <div class="absolute top-2 right-2 flex flex-col items-end gap-1">
-                  <%= cond do %>
-                    <% photo.manual_match -> %>
-                      <div class="bg-amber-400 text-[#111111] font-sans text-[10px] font-bold uppercase tracking-wider px-2 py-1">
-                        ★ Pick
-                      </div>
-                    <% photo.preference_score != nil and photo.preference_score >= @match_threshold -> %>
-                      <div class="bg-[#111111] text-[#fcfbf9] font-sans text-[10px] font-bold uppercase tracking-wider px-2 py-1">
-                        ✓ Match
-                      </div>
-                    <% true -> %>
-                  <% end %>
-                  <%= if photo.project do %>
-                    <div class="bg-[#fcfbf9]/90 border border-gray-300 font-sans text-[9px] uppercase tracking-wider px-2 py-0.5 text-gray-500 max-w-[80px] truncate">
-                      {photo.project}
-                    </div>
-                  <% end %>
-                </div>
-
-                <%!-- Hover overlay — failed variant --%>
-                <%= cond do %>
-                  <% photo.curation_status == "failed" -> %>
-                    <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
-                      <p class="font-sans text-[10px] uppercase tracking-widest text-red-400 text-center">
-                        Curation failed
-                      </p>
-                      <%= if photo.failure_reason && photo.failure_reason != "" do %>
-                        <p class="font-mono text-[9px] text-gray-400 text-center leading-snug px-2 truncate w-full">
-                          {photo.failure_reason}
-                        </p>
-                      <% end %>
-                      <button
-                        phx-click="retry_photo"
-                        phx-value-id={photo.id}
-                        class="font-sans text-[10px] uppercase tracking-widest text-[#fcfbf9] border border-gray-500 hover:border-white px-4 py-2 transition-colors"
-                      >
-                        Retry
-                      </button>
-                      <button
-                        phx-click="delete_photo"
-                        phx-value-id={photo.id}
-                        data-confirm="Remove this photo?"
-                        class="font-sans text-[9px] uppercase tracking-widest text-gray-600 hover:text-red-400 transition-colors"
-                      >
-                        discard
-                      </button>
-                    </div>
-                  <% photo.curation_status == "rejected" -> %>
-                    <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
-                      <p class="font-sans text-[10px] uppercase tracking-widest text-red-400 text-center">
-                        Rejected
-                      </p>
-                      <p class="font-mono text-[9px] text-gray-500 text-center leading-snug px-2 truncate w-full">
-                        {Path.basename(photo.file_path || "")}
-                      </p>
-                      <button
-                        phx-click="restore_photo"
-                        phx-value-id={photo.id}
-                        class="font-sans text-[10px] uppercase tracking-widest text-[#fcfbf9] border border-gray-500 hover:border-white px-4 py-2 transition-colors"
-                      >
-                        Restore
-                      </button>
-                      <button
-                        phx-click="delete_photo"
-                        phx-value-id={photo.id}
-                        data-confirm="Hard-delete this photo (file + row)?"
-                        class="font-sans text-[9px] uppercase tracking-widest text-gray-600 hover:text-red-400 transition-colors"
-                      >
-                        delete forever
-                      </button>
-                    </div>
-                  <% true -> %>
-                    <%!-- Hover overlay — normal variant --%>
-                    <div class="absolute inset-0 bg-[#111111]/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
-                      <button
-                        phx-click="delete_photo"
-                        phx-value-id={photo.id}
-                        data-confirm="Remove this photo from the archive?"
-                        class="absolute top-2 left-2 font-sans text-[9px] uppercase tracking-widest text-gray-600 hover:text-red-400 border border-gray-800 hover:border-red-600 px-2 py-1 transition-colors"
-                      >
-                        delete
-                      </button>
-
-                      <p class="text-[#fcfbf9] font-serif text-sm leading-snug mb-1">
-                        {photo.subject}
-                      </p>
-
-                      <%!-- Score breakdown --%>
-                      <div class="flex items-center gap-1.5 mt-1 mb-1 flex-wrap">
-                        <%= if vibe do %>
-                          <span class="font-sans text-[9px] uppercase tracking-wider text-gray-400 border border-gray-700 px-1.5 py-0.5">
-                            vibe {vibe}
-                          </span>
-                        <% end %>
-                        <%= if photo.preference_score do %>
-                          <span class="font-sans text-[9px] uppercase tracking-wider text-gray-400 border border-gray-700 px-1.5 py-0.5">
-                            pref {photo.preference_score}
-                          </span>
-                        <% end %>
-                        <%= if photo.technical_score do %>
-                          <span class="font-sans text-[9px] uppercase tracking-wider text-gray-400 border border-gray-700 px-1.5 py-0.5">
-                            tech {photo.technical_score}
-                          </span>
-                        <% end %>
-                        <%= if photo.content_type do %>
-                          <span class="font-sans text-[9px] uppercase tracking-wider text-gray-500">
-                            {photo.content_type}
-                          </span>
-                        <% end %>
-                      </div>
-
-                      <div class="flex flex-wrap gap-1 mt-1">
-                        <%= for tag <- photo.suggested_tags do %>
-                          <button
-                            phx-click="delete_tag"
-                            phx-value-id={photo.id}
-                            phx-value-tag={tag}
-                            class="group/tag font-sans text-[10px] uppercase tracking-wider border border-gray-600 text-gray-400 px-1.5 py-0.5 hover:border-red-500 hover:text-red-400 transition-colors flex items-center gap-1"
-                          >
-                            {String.downcase(tag)}<span class="opacity-0 group-hover/tag:opacity-100 transition-opacity leading-none">×</span>
-                          </button>
-                        <% end %>
-                        <input
-                          type="text"
-                          placeholder="+ tag"
-                          maxlength="30"
-                          phx-keyup="add_tag"
-                          phx-key="Enter"
-                          phx-value-id={photo.id}
-                          name="tag"
-                          class="font-sans text-[10px] uppercase tracking-wider border border-gray-700 border-dashed text-gray-500 bg-transparent px-1.5 py-0.5 w-16 focus:outline-none focus:border-gray-400 focus:text-gray-300 placeholder-gray-700"
-                        />
-                      </div>
-
-                      <div class="flex items-center justify-between mt-3">
-                        <div class="flex gap-1">
-                          <%= for star <- 1..5 do %>
-                            <button
-                              phx-click="rate"
-                              phx-value-id={photo.id}
-                              phx-value-rating={star}
-                              class={[
-                                "text-lg leading-none transition-colors",
-                                photo.user_rating && photo.user_rating >= star && "text-[#fcfbf9]",
-                                !(photo.user_rating && photo.user_rating >= star) &&
-                                  "text-gray-600 hover:text-gray-300"
-                              ]}
-                            >
-                              ★
-                            </button>
-                          <% end %>
-                        </div>
-                        <button
-                          phx-click="toggle_match"
-                          phx-value-id={photo.id}
-                          title="Chef's pick — manual override, independent of the preference score"
-                          class={[
-                            "font-sans text-[10px] uppercase tracking-widest px-2 py-1 transition-colors",
-                            photo.manual_match &&
-                              "bg-amber-400 text-[#111111] border border-amber-400 hover:bg-amber-300",
-                            !photo.manual_match &&
-                              "text-gray-500 border border-gray-700 hover:border-amber-400 hover:text-amber-300"
-                          ]}
-                        >
-                          {if photo.manual_match, do: "★ picked", else: "☆ pick"}
-                        </button>
-                      </div>
-
-                      <form phx-submit="set_project" class="mt-2 flex gap-1">
-                        <input type="hidden" name="_id" value={photo.id} />
-                        <input
-                          type="text"
-                          name="project"
-                          value={photo.project || ""}
-                          placeholder="project..."
-                          class="flex-1 bg-transparent border-b border-gray-600 text-gray-300 font-sans text-xs px-1 py-0.5 focus:outline-none focus:border-gray-300 placeholder-gray-600"
-                        />
-                        <button
-                          type="submit"
-                          class="text-gray-500 hover:text-gray-200 font-sans text-xs px-1 uppercase tracking-wider"
-                        >
-                          set
-                        </button>
-                      </form>
-                    </div>
-                <% end %>
-              </div>
-            <% end %>
-          </div>
-
-          <%!-- Pagination --%>
-          <%= if @pages > 1 do %>
-            <div class="mt-12 flex items-center justify-center gap-2 font-sans text-xs uppercase tracking-widest">
-              <%= if @page > 1 do %>
-                <button
-                  phx-click="page"
-                  phx-value-n={@page - 1}
-                  class="border border-gray-300 px-4 py-2 hover:border-[#111111] transition-colors"
-                >
-                  ← Prev
-                </button>
-              <% end %>
-              <span class="px-4 py-2 text-gray-400">
-                {@page} / {@pages}
-              </span>
-              <%= if @page < @pages do %>
-                <button
-                  phx-click="page"
-                  phx-value-n={@page + 1}
-                  class="border border-gray-300 px-4 py-2 hover:border-[#111111] transition-colors"
-                >
-                  Next →
+                  {proj}
                 </button>
               <% end %>
             </div>
+
+            <form phx-submit="bulk_assign_input" class="flex gap-1 flex-1 min-w-[180px]">
+              <input
+                type="text"
+                name="value"
+                value={@bulk_project}
+                phx-change="bulk_project_input"
+                phx-debounce="200"
+                placeholder="New project name"
+                class="flex-1 bg-transparent min-w-0 rounded-full border border-line focus:border-kitty px-4 py-1.5 font-sans text-sm text-ink placeholder-ink-soft/70 focus:outline-none"
+              />
+              <button
+                type="submit"
+                class="rounded-full bg-kitty px-4 py-1.5 font-sans text-sm font-semibold text-ink hover:bg-[#ff9fb6] transition-colors"
+              >
+                Assign
+              </button>
+            </form>
+
+            <button
+              phx-click="bulk_reject"
+              data-confirm={"Reject #{MapSet.size(@selected)} photos? (reversible)"}
+              class="rounded-full px-3 py-1.5 font-sans text-sm text-red-700 hover:bg-red-50 transition-colors shrink-0"
+            >
+              Reject
+            </button>
+            <button
+              phx-click="select_all"
+              class="rounded-full px-3 py-1.5 font-sans text-sm text-ink-soft hover:bg-kitty-soft hover:text-ink transition-colors shrink-0"
+            >
+              Select page
+            </button>
+            <button
+              phx-click="clear_selection"
+              class="rounded-full px-3 py-1.5 font-sans text-sm text-ink-soft hover:bg-kitty-soft hover:text-ink transition-colors shrink-0"
+            >
+              Clear
+            </button>
+          </div>
+        <% end %>
+
+        <%= if @filter not in [:bursts, :copies] do %>
+          <%!-- Keyboard hint --%>
+          <p class="mb-4 font-sans text-xs text-ink-soft">
+            Click a photo, then press
+            <span :for={
+              {key, action} <- [{"1–5", "rate"}, {"p", "pick"}, {"x", "reject"}, {"m", "select"}]
+            }>
+              <kbd class="ml-1.5 rounded-md bg-kitty-soft px-1.5 py-0.5 font-sans font-semibold text-ink">
+                {key}
+              </kbd>
+              {action}
+            </span>
+          </p>
+
+          <button
+            :if={@new_photos > 0}
+            phx-click="show_new_photos"
+            class="mb-4 rounded-full bg-kitty px-5 py-2 font-sans text-sm font-semibold text-ink transition-colors hover:bg-[#ff9fb6]"
+          >
+            Show {@new_photos} new {if @new_photos == 1, do: "photo", else: "photos"}
+          </button>
+
+          <%!-- Gallery Grid --%>
+          <%= if @photos == [] do %>
+            <div class="text-center py-24 text-gray-400 font-serif italic text-xl">
+              <%= cond do %>
+                <% @total == 0 -> %>
+                  <Layouts.bow class="mx-auto mb-5 h-10 w-16" /> No photos yet.
+                  <.link navigate={~p"/"} class="border-b border-gray-400">
+                    Import some.
+                  </.link>
+                <% @search != "" -> %>
+                  No photos match "{@search}".
+                <% true -> %>
+                  No photos match this filter.
+              <% end %>
+            </div>
+          <% else %>
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+              <%= for photo <- @photos do %>
+                <% vibe = Photos.vibe_score(photo, @tag_profile) %>
+                <% selected? = MapSet.member?(@selected, photo.id) %>
+                <div
+                  class={[
+                    "group relative aspect-square overflow-hidden rounded-xl bg-gray-100 focus:outline-none focus:ring-3 focus:ring-offset-2",
+                    selected? && "ring-3 ring-kitty ring-offset-2",
+                    !selected? && "focus:ring-kitty"
+                  ]}
+                  tabindex="0"
+                  phx-keydown="photo_keydown"
+                  phx-value-id={photo.id}
+                >
+                  <%!-- Selection checkbox (bottom-left, out of the way of hover overlay's delete + top-right badges) --%>
+                  <button
+                    phx-click="toggle_select"
+                    phx-value-id={photo.id}
+                    title="select (m)"
+                    class={[
+                      "absolute bottom-2 left-2 z-20 w-7 h-7 rounded-full flex items-center justify-center font-sans text-sm font-bold transition-all",
+                      selected? && "bg-kitty text-ink border-2 border-kitty",
+                      !selected? &&
+                        "bg-[#fcfbf9]/90 text-transparent border-2 border-gray-300 opacity-0 group-hover:opacity-100 hover:border-[#111111] hover:text-gray-500"
+                    ]}
+                  >
+                    ✓
+                  </button>
+                  <%= if photo.url do %>
+                    <img
+                      src={photo.url}
+                      alt={photo.subject || "Photo"}
+                      class="object-cover w-full h-full transition-transform duration-500 group-hover:scale-105"
+                    />
+                  <% else %>
+                    <div class="w-full h-full flex flex-col items-center justify-center gap-2 bg-gray-100">
+                      <span class="text-red-400 font-sans text-lg">✗</span>
+                      <span class="font-mono text-[9px] text-gray-400 text-center px-2 leading-snug truncate w-full text-center">
+                        {Path.basename(photo.file_path || "")}
+                      </span>
+                    </div>
+                  <% end %>
+
+                  <%!-- Primary score — top-left --%>
+                  <% primary = vibe || photo.preference_score %>
+                  <%= if primary do %>
+                    <div class={[
+                      "absolute top-2 left-2 rounded-full font-sans text-xs font-bold tabular-nums px-2.5 py-1",
+                      primary >= 70 && "bg-kuromi text-white",
+                      (primary >= 40 and primary < 70) &&
+                        "bg-white/90 text-ink",
+                      primary < 40 && "bg-white/80 text-ink-soft"
+                    ]}>
+                      {primary}
+                    </div>
+                  <% end %>
+
+                  <%!-- Match status + project — top-right --%>
+                  <div class="absolute top-2 right-2 flex flex-col items-end gap-1">
+                    <%= cond do %>
+                      <% photo.manual_match -> %>
+                        <div class="rounded-full bg-purin text-ink font-sans text-xs font-bold px-2.5 py-1">
+                          ★ Pick
+                        </div>
+                      <% photo.preference_score != nil and photo.preference_score >= @match_threshold -> %>
+                        <div class="rounded-full bg-kuromi text-white font-sans text-xs font-bold px-2.5 py-1">
+                          Match
+                        </div>
+                      <% true -> %>
+                    <% end %>
+                    <%= if photo.project do %>
+                      <div class="max-w-[110px] truncate rounded-full bg-white/90 px-2.5 py-1 font-sans text-xs text-ink">
+                        {photo.project}
+                      </div>
+                    <% end %>
+                  </div>
+
+                  <%!-- Hover overlay — failed variant --%>
+                  <%= cond do %>
+                    <% photo.curation_status == "failed" and @filter == :failed -> %>
+                      <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                        <p class="font-sans text-xs text-kitty text-center">
+                          Couldn't describe this photo
+                        </p>
+                        <%= if photo.failure_reason && photo.failure_reason != "" do %>
+                          <p class="font-sans text-xs text-gray-300 text-center leading-snug px-2 truncate w-full">
+                            {photo.failure_reason}
+                          </p>
+                        <% end %>
+                        <button
+                          phx-click="retry_photo"
+                          phx-value-id={photo.id}
+                          class="font-sans text-xs rounded-full bg-kitty px-5 py-2 font-semibold text-ink hover:bg-[#ff9fb6] transition-colors"
+                        >
+                          Retry
+                        </button>
+                        <button
+                          phx-click="delete_photo"
+                          phx-value-id={photo.id}
+                          data-confirm="Remove this photo?"
+                          class="font-sans text-xs text-gray-300 hover:text-red-300 transition-colors"
+                        >
+                          discard
+                        </button>
+                      </div>
+                    <% photo.curation_status == "rejected" -> %>
+                      <div class="absolute inset-0 bg-[#111111]/85 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
+                        <p class="font-sans text-xs text-kitty text-center">
+                          Rejected
+                        </p>
+                        <p class="font-sans text-xs text-gray-300 text-center leading-snug px-2 truncate w-full">
+                          {Path.basename(photo.file_path || "")}
+                        </p>
+                        <button
+                          phx-click="restore_photo"
+                          phx-value-id={photo.id}
+                          class="font-sans text-xs rounded-full bg-kitty px-5 py-2 font-semibold text-ink hover:bg-[#ff9fb6] transition-colors"
+                        >
+                          Restore
+                        </button>
+                        <button
+                          phx-click="delete_photo"
+                          phx-value-id={photo.id}
+                          data-confirm="Hard-delete this photo (file + row)?"
+                          class="font-sans text-xs text-gray-300 hover:text-red-300 transition-colors"
+                        >
+                          delete forever
+                        </button>
+                      </div>
+                    <% true -> %>
+                      <%!-- Hover overlay — normal variant --%>
+                      <div class="absolute inset-0 bg-[#111111]/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-end p-4">
+                        <button
+                          phx-click="delete_photo"
+                          phx-value-id={photo.id}
+                          data-confirm="Remove this photo from the archive?"
+                          class="absolute top-2 left-2 font-sans text-xs text-gray-300 hover:text-red-300 px-1 py-1 transition-colors"
+                        >
+                          delete
+                        </button>
+
+                        <p class="text-[#fcfbf9] font-serif text-sm leading-snug mb-1">
+                          <%= case photo.curation_status do %>
+                            <% "pending" -> %>
+                              <span class="italic text-kitty">describing…</span>
+                            <% "failed" -> %>
+                              <span class="italic">No description</span>
+                              <button
+                                phx-click="retry_photo"
+                                phx-value-id={photo.id}
+                                title={photo.failure_reason}
+                                class="ml-2 font-sans text-xs text-kitty underline"
+                              >
+                                Retry
+                              </button>
+                            <% _ -> %>
+                              {photo.subject}
+                          <% end %>
+                        </p>
+
+                        <%!-- Score breakdown --%>
+                        <div class="flex items-center gap-1.5 mt-1 mb-1 flex-wrap">
+                          <%= if vibe do %>
+                            <span class="font-sans text-xs text-gray-300 rounded-full bg-white/10 px-2 py-0.5">
+                              vibe {vibe}
+                            </span>
+                          <% end %>
+                          <%= if photo.preference_score do %>
+                            <span class="font-sans text-xs text-gray-300 rounded-full bg-white/10 px-2 py-0.5">
+                              pref {photo.preference_score}
+                            </span>
+                          <% end %>
+                          <%= if photo.technical_score do %>
+                            <span class="font-sans text-xs text-gray-300 rounded-full bg-white/10 px-2 py-0.5">
+                              tech {photo.technical_score}
+                            </span>
+                          <% end %>
+                          <%= if photo.content_type do %>
+                            <span class="font-sans text-xs text-gray-300">
+                              {photo.content_type}
+                            </span>
+                          <% end %>
+                        </div>
+
+                        <div class="flex flex-wrap gap-1 mt-1">
+                          <%= for tag <- photo.suggested_tags do %>
+                            <button
+                              phx-click="delete_tag"
+                              phx-value-id={photo.id}
+                              phx-value-tag={tag}
+                              class="group/tag font-sans text-xs rounded-full bg-white/10 text-gray-200 px-2 py-0.5 hover:bg-red-400/30 transition-colors flex items-center gap-1"
+                            >
+                              {String.downcase(tag)}<span class="opacity-0 group-hover/tag:opacity-100 transition-opacity leading-none">×</span>
+                            </button>
+                          <% end %>
+                          <input
+                            type="text"
+                            placeholder="+ tag"
+                            maxlength="30"
+                            phx-keyup="add_tag"
+                            phx-key="Enter"
+                            phx-value-id={photo.id}
+                            name="tag"
+                            class="font-sans text-xs rounded-full border border-gray-500 border-dashed text-gray-300 bg-transparent px-1.5 py-0.5 w-16 focus:outline-none focus:border-gray-400 focus:text-gray-300 placeholder-gray-400"
+                          />
+                        </div>
+
+                        <div class="flex items-center justify-between mt-3">
+                          <div class="flex gap-1">
+                            <%= for star <- 1..5 do %>
+                              <button
+                                phx-click="rate"
+                                phx-value-id={photo.id}
+                                phx-value-rating={star}
+                                class={[
+                                  "text-lg leading-none transition-colors",
+                                  photo.user_rating && photo.user_rating >= star && "text-purin",
+                                  !(photo.user_rating && photo.user_rating >= star) &&
+                                    "text-gray-300 hover:text-purin"
+                                ]}
+                              >
+                                ★
+                              </button>
+                            <% end %>
+                          </div>
+                          <button
+                            phx-click="toggle_match"
+                            phx-value-id={photo.id}
+                            title="Chef's pick — manual override, independent of the preference score"
+                            class={[
+                              "font-sans text-xs rounded-full px-3 py-1 font-semibold transition-colors",
+                              photo.manual_match &&
+                                "bg-purin text-ink",
+                              !photo.manual_match &&
+                                "text-gray-300 bg-white/10 hover:bg-purin hover:text-ink"
+                            ]}
+                          >
+                            {if photo.manual_match, do: "★ Picked", else: "☆ Pick"}
+                          </button>
+                        </div>
+
+                        <form phx-submit="set_project" class="mt-2 flex gap-1 pl-8">
+                          <input type="hidden" name="_id" value={photo.id} />
+                          <input
+                            type="text"
+                            name="project"
+                            value={photo.project || ""}
+                            placeholder="project..."
+                            class="flex-1 bg-transparent border-b border-gray-600 text-gray-300 font-sans text-xs px-1 py-0.5 focus:outline-none focus:border-gray-300 placeholder-gray-400"
+                          />
+                          <button
+                            type="submit"
+                            class="text-gray-300 hover:text-gray-200 font-sans text-xs px-1 uppercase tracking-wider"
+                          >
+                            set
+                          </button>
+                        </form>
+                      </div>
+                  <% end %>
+                </div>
+              <% end %>
+            </div>
+
+            <%!-- Pagination --%>
+            <%= if @pages > 1 do %>
+              <div class="mt-12 flex items-center justify-center gap-2 font-sans text-sm">
+                <%= if @page > 1 do %>
+                  <button
+                    phx-click="page"
+                    phx-value-n={@page - 1}
+                    class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
+                  >
+                    ← Prev
+                  </button>
+                <% end %>
+                <span class="px-4 py-2 text-ink-soft tabular-nums">
+                  {@page} / {@pages}
+                </span>
+                <%= if @page < @pages do %>
+                  <button
+                    phx-click="page"
+                    phx-value-n={@page + 1}
+                    class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
+                  >
+                    Next →
+                  </button>
+                <% end %>
+              </div>
+            <% end %>
           <% end %>
         <% end %>
-      <% end %>
-      <%!-- /if @filter not in [:bursts, :copies] --%>
+        <%!-- /if @filter not in [:bursts, :copies] --%>
 
-      <%!-- Inspector overlay (Direction C) — focus layer for a single group.
+        <%!-- Inspector overlay (Direction C) — focus layer for a single group.
 
            Colocated JS hooks below are extracted at compile time by
            Phoenix.LiveView.ColocatedHook and bundled via the
            `phoenix-colocated/orchestrator` import in app.js. --%>
-      <script :type={Phoenix.LiveView.ColocatedHook} name=".LoupeStage">
-        export default {
-          mounted() {
-            this.loupe = document.getElementById("inspector-loupe");
-            this.badge = document.getElementById("inspector-zoom-badge");
-            const size = 190;
-            this.handleMove = (e) => {
-              if (!this.loupe) return;
-              const rect = this.el.getBoundingClientRect();
-              const x = e.clientX - rect.left;
-              const y = e.clientY - rect.top;
-              const fx = (x / rect.width) * 100;
-              const fy = (y / rect.height) * 100;
-              const url = this.el.dataset.activeUrl;
-              const zoom = parseFloat(this.el.dataset.zoom || "2.6");
-              const loupeX = Math.max(6, Math.min(x - size/2, rect.width - size - 6));
-              const loupeY = Math.max(6, y - size - 16);
-              this.loupe.style.left = loupeX + "px";
-              this.loupe.style.top = loupeY + "px";
-              this.loupe.style.backgroundImage = url ? `url("${url}")` : "none";
-              this.loupe.style.backgroundSize = (zoom * 100) + "%";
-              this.loupe.style.backgroundPosition = fx + "% " + fy + "%";
-              this.loupe.style.opacity = 1;
-              if (this.badge) this.badge.style.opacity = 1;
-            };
-            this.handleLeave = () => {
-              if (this.loupe) this.loupe.style.opacity = 0;
-              if (this.badge) this.badge.style.opacity = 0;
-            };
-            this.el.addEventListener("mousemove", this.handleMove);
-            this.el.addEventListener("mouseleave", this.handleLeave);
-          },
-          destroyed() {
-            this.el.removeEventListener("mousemove", this.handleMove);
-            this.el.removeEventListener("mouseleave", this.handleLeave);
+        <script :type={Phoenix.LiveView.ColocatedHook} name=".LoupeStage">
+          export default {
+            mounted() {
+              this.loupe = document.getElementById("inspector-loupe");
+              this.badge = document.getElementById("inspector-zoom-badge");
+              const size = 190;
+              this.handleMove = (e) => {
+                if (!this.loupe) return;
+                const rect = this.el.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                const fx = (x / rect.width) * 100;
+                const fy = (y / rect.height) * 100;
+                const url = this.el.dataset.activeUrl;
+                const zoom = parseFloat(this.el.dataset.zoom || "2.6");
+                const loupeX = Math.max(6, Math.min(x - size/2, rect.width - size - 6));
+                const loupeY = Math.max(6, y - size - 16);
+                this.loupe.style.left = loupeX + "px";
+                this.loupe.style.top = loupeY + "px";
+                this.loupe.style.backgroundImage = url ? `url("${url}")` : "none";
+                this.loupe.style.backgroundSize = (zoom * 100) + "%";
+                this.loupe.style.backgroundPosition = fx + "% " + fy + "%";
+                this.loupe.style.opacity = 1;
+                if (this.badge) this.badge.style.opacity = 1;
+              };
+              this.handleLeave = () => {
+                if (this.loupe) this.loupe.style.opacity = 0;
+                if (this.badge) this.badge.style.opacity = 0;
+              };
+              this.el.addEventListener("mousemove", this.handleMove);
+              this.el.addEventListener("mouseleave", this.handleLeave);
+            },
+            destroyed() {
+              this.el.removeEventListener("mousemove", this.handleMove);
+              this.el.removeEventListener("mouseleave", this.handleLeave);
+            }
           }
-        }
-      </script>
-      <script :type={Phoenix.LiveView.ColocatedHook} name=".InspectorKeys">
-        export default {
-          mounted() {
-            this.handleKey = (e) => {
-              const tag = (e.target.tagName || "").toLowerCase();
-              if (tag === "input" || tag === "textarea") return;
-              switch (e.key) {
-                case "Escape":
-                  this.pushEvent("close_inspector"); break;
-                case "ArrowRight":
-                  e.preventDefault(); this.pushEvent("cycle", {dir: "next"}); break;
-                case "ArrowLeft":
-                  e.preventDefault(); this.pushEvent("cycle", {dir: "prev"}); break;
-                case " ":
-                case "f":
-                case "F":
-                  e.preventDefault(); this.pushEvent("flip"); break;
-                case "k":
-                case "K":
-                  this.pushEvent("inspector_keep"); break;
-                case "x":
-                case "X":
-                  this.pushEvent("inspector_reject"); break;
-              }
-            };
-            // Capture-phase click handler so we can intercept shift-click on
-            // filmstrip thumbs before LiveView fires the plain set_active.
-            this.handleShiftClick = (e) => {
-              if (!e.shiftKey) return;
-              const thumb = e.target.closest(".inspector-thumb");
-              if (!thumb) return;
-              e.preventDefault();
-              e.stopImmediatePropagation();
-              const idx = parseInt(thumb.dataset.index, 10);
-              this.pushEvent("toggle_compare", {index: idx});
-            };
-            window.addEventListener("keydown", this.handleKey);
-            this.el.addEventListener("click", this.handleShiftClick, true);
-          },
-          destroyed() {
-            window.removeEventListener("keydown", this.handleKey);
-            this.el.removeEventListener("click", this.handleShiftClick, true);
+        </script>
+        <script :type={Phoenix.LiveView.ColocatedHook} name=".InspectorKeys">
+          export default {
+            mounted() {
+              this.handleKey = (e) => {
+                const tag = (e.target.tagName || "").toLowerCase();
+                if (tag === "input" || tag === "textarea") return;
+                switch (e.key) {
+                  case "Escape":
+                    this.pushEvent("close_inspector"); break;
+                  case "ArrowRight":
+                    e.preventDefault(); this.pushEvent("cycle", {dir: "next"}); break;
+                  case "ArrowLeft":
+                    e.preventDefault(); this.pushEvent("cycle", {dir: "prev"}); break;
+                  case " ":
+                  case "f":
+                  case "F":
+                    e.preventDefault(); this.pushEvent("flip"); break;
+                  case "k":
+                  case "K":
+                    this.pushEvent("inspector_keep"); break;
+                  case "x":
+                  case "X":
+                    this.pushEvent("inspector_reject"); break;
+                }
+              };
+              // Capture-phase click handler so we can intercept shift-click on
+              // filmstrip thumbs before LiveView fires the plain set_active.
+              this.handleShiftClick = (e) => {
+                if (!e.shiftKey) return;
+                const thumb = e.target.closest(".inspector-thumb");
+                if (!thumb) return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                const idx = parseInt(thumb.dataset.index, 10);
+                this.pushEvent("toggle_compare", {index: idx});
+              };
+              window.addEventListener("keydown", this.handleKey);
+              this.el.addEventListener("click", this.handleShiftClick, true);
+            },
+            destroyed() {
+              window.removeEventListener("keydown", this.handleKey);
+              this.el.removeEventListener("click", this.handleShiftClick, true);
+            }
           }
-        }
-      </script>
-      <%= if @inspect_state do %>
-        <% st = @inspect_state %>
-        <% frames = inspector_frames_for_render(assigns, st) %>
-        <% n = length(frames) %>
-        <% f = Enum.at(frames, st.active) %>
-        <% other_idx =
-          cond do
-            is_integer(st.compare) and st.compare != st.active -> st.compare
-            true -> rem(st.active + 1, max(n, 1))
-          end %>
-        <% other = Enum.at(frames, other_idx) %>
-        <% group_id = st.group_id %>
-        <% kind = st.kind %>
-        <% reason = survey_reason(kind, frames) %>
-        <% group_date = case f do
-          %{captured_at: dt} -> format_group_date(dt)
-          _ -> "—"
-        end %>
+        </script>
+        <%= if @inspect_state do %>
+          <% st = @inspect_state %>
+          <% frames = inspector_frames_for_render(assigns, st) %>
+          <% n = length(frames) %>
+          <% f = Enum.at(frames, st.active) %>
+          <% other_idx =
+            cond do
+              is_integer(st.compare) and st.compare != st.active -> st.compare
+              true -> rem(st.active + 1, max(n, 1))
+            end %>
+          <% other = Enum.at(frames, other_idx) %>
+          <% group_id = st.group_id %>
+          <% kind = st.kind %>
+          <% reason = survey_reason(kind, frames) %>
+          <% group_date =
+            case f do
+              %{captured_at: dt} -> format_group_date(dt)
+              _ -> "—"
+            end %>
 
-        <div
-          id="inspector-scrim"
-          phx-hook=".InspectorKeys"
-          class="fixed inset-0 z-50 flex items-center justify-center p-6 bg-[rgba(20,18,14,0.62)]"
-          style="backdrop-filter: blur(3px);"
-        >
           <div
-            phx-click-away="close_inspector"
-            class="bg-[#fcfbf9] border border-[#111] flex flex-col overflow-hidden"
-            style="width: min(1240px, 96vw); height: min(860px, 94vh); box-shadow: 0 30px 90px rgba(0,0,0,0.4);"
+            id="inspector-scrim"
+            phx-hook=".InspectorKeys"
+            class="fixed inset-0 z-50 flex items-center justify-center p-6 bg-[rgba(20,18,14,0.62)]"
+            style="backdrop-filter: blur(3px);"
           >
-            <%!-- Header --%>
-            <div class="flex items-center justify-between px-5 py-3.5 border-b-2 border-[#111] bg-white shrink-0">
-              <div class="flex items-baseline gap-3.5 min-w-0">
-                <span class="font-sans font-black text-[16px] tracking-tight">
-                  {inspector_kind_word(kind)} {String.pad_leading("#{group_id}", 2, "0")}
-                </span>
-                <span class="font-mono text-[12px] text-[#a8a8a8] truncate">
-                  {n} frames<%= if group_date != "—", do: " · #{group_date}" %>
-                </span>
-              </div>
-              <div class="flex items-center gap-2.5 shrink-0">
-                <span class="font-serif italic text-[13px] text-[#7a7a7a] mr-1 hidden md:inline">
-                  ← → flip · Space toggle · K keep · X reject · Esc close
-                </span>
-                <.ghost_btn strong phx-click="close_inspector">✕ Close</.ghost_btn>
-              </div>
-            </div>
-
-            <div class="flex flex-1 min-h-0">
-              <%!-- Stage column --%>
-              <div class="flex-1 min-w-0 flex flex-col px-5 py-4 overflow-y-auto">
-                <div
-                  id="inspector-stage"
-                  phx-hook=".LoupeStage"
-                  data-active-url={(f && f.url) || ""}
-                  data-zoom={st.zoom}
-                  class="relative flex-1 min-h-[260px] bg-[#0d0d0d] border border-[#d6d3cc] overflow-hidden cursor-crosshair"
-                >
-                  <%= for {fr, i} <- Enum.with_index(frames) do %>
-                    <img
-                      src={fr.url}
-                      draggable="false"
-                      class="absolute inset-0 w-full h-full object-contain"
-                      style={"opacity: #{if i == st.active, do: 1, else: 0}; transition: opacity .1s;"}
-                    />
-                  <% end %>
-
-                  <%!-- Active frame badge --%>
-                  <div class="absolute top-3 left-3 flex items-center gap-2.5 bg-[#111]/80 px-3 py-1.5 z-10">
-                    <span class="font-sans uppercase tracking-[0.24em] text-[9px] font-semibold text-white">
-                      Frame {st.active + 1}
-                    </span>
-                    <%= if f do %>
-                      <span class="font-mono text-[11px] text-[#d6d6d6] truncate max-w-[260px]">
-                        {Path.basename(f.file_path)}
-                      </span>
-                    <% end %>
-                  </div>
-
-                  <%!-- A/B compare flag --%>
-                  <%= if is_integer(st.compare) do %>
-                    <div class="absolute top-3 right-3 bg-[#b94900] px-2.5 py-1.5 z-10">
-                      <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-white">
-                        A/B · {st.active + 1} ⇄ {st.compare + 1}
-                      </span>
-                    </div>
-                  <% end %>
-
-                  <%!-- Loupe (positioned + styled by the LoupeStage hook) --%>
-                  <div
-                    id="inspector-loupe"
-                    class="pointer-events-none absolute rounded-full border-2 border-white opacity-0 z-20"
-                    style="width: 190px; height: 190px; box-shadow: 0 8px 30px rgba(0,0,0,0.5); background-repeat: no-repeat;"
-                  ></div>
-                  <%!-- Zoom badge — corner-pinned to the stage so it stays
-                       readable regardless of where the loupe is. --%>
-                  <div
-                    id="inspector-zoom-badge"
-                    class="absolute bottom-3 right-3 z-10 opacity-0 transition-opacity duration-100 font-mono text-[10px] text-white bg-[#111]/80 px-2 py-1"
-                  >
-                    {:erlang.float_to_binary(st.zoom * 1.0, decimals: 1)}×
-                  </div>
+            <div
+              phx-click-away="close_inspector"
+              class="bg-[#fcfbf9] border border-[#111] flex flex-col overflow-hidden"
+              style="width: min(1240px, 96vw); height: min(860px, 94vh); box-shadow: 0 30px 90px rgba(0,0,0,0.4);"
+            >
+              <%!-- Header --%>
+              <div class="flex items-center justify-between px-5 py-3.5 border-b-2 border-[#111] bg-white shrink-0">
+                <div class="flex items-baseline gap-3.5 min-w-0">
+                  <span class="font-sans font-black text-[16px] tracking-tight">
+                    {inspector_kind_word(kind)} {String.pad_leading("#{group_id}", 2, "0")}
+                  </span>
+                  <span class="font-mono text-[12px] text-[#a8a8a8] truncate">
+                    {n} frames{if group_date != "—", do: " · #{group_date}"}
+                  </span>
                 </div>
-
-                <%!-- Controls under stage --%>
-                <div class="flex items-center gap-3 mt-3 flex-wrap">
-                  <button
-                    phx-click="flip"
-                    class="font-sans uppercase tracking-[0.16em] text-[11px] font-bold px-4 py-2 border border-[#111] bg-white text-[#111] cursor-pointer"
-                  >
-                    ⟲ Flip
-                  </button>
-                  <div class="flex items-center gap-1.5">
-                    <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#7a7a7a]">
-                      Zoom
-                    </span>
-                    <%= for z <- [2.0, 2.6, 4.0] do %>
-                      <button
-                        phx-click="set_zoom"
-                        phx-value-zoom={z}
-                        class={[
-                          "font-mono text-[11px] px-2 py-1 border border-[#d6d3cc] cursor-pointer",
-                          st.zoom == z && "bg-[#111] text-[#fcfbf9]",
-                          st.zoom != z && "bg-white text-[#111]"
-                        ]}
-                      >
-                        {:erlang.float_to_binary(z, decimals: 1)}×
-                      </button>
-                    <% end %>
-                  </div>
-                  <div class="flex-1"></div>
-                  <%= if f do %>
-                    <div class="shrink-0 w-[230px]">
-                      <.action_bar photo_id={f.id} />
-                    </div>
-                  <% end %>
+                <div class="flex items-center gap-2.5 shrink-0">
+                  <span class="font-serif italic text-[13px] text-[#7a7a7a] mr-1 hidden md:inline">
+                    ← → flip · Space toggle · K keep · X reject · Esc close
+                  </span>
+                  <.ghost_btn strong phx-click="close_inspector">✕ Close</.ghost_btn>
                 </div>
+              </div>
 
-                <%!-- Filmstrip --%>
-                <div class="flex gap-2 mt-3.5 overflow-x-auto pb-1">
-                  <%= for {fr, i} <- Enum.with_index(frames) do %>
-                    <% active? = i == st.active %>
-                    <% compare? = i == st.compare %>
-                    <% keeper? = i == 0 %>
-                    <button
-                      phx-click="set_active"
-                      phx-value-index={i}
-                      title={if(keeper?, do: "suggested keeper · ", else: "") <> "click to view · shift-click to pin A/B"}
-                      data-index={i}
-                      class={[
-                        "relative p-0 border-2 bg-[#0f0f0f] cursor-pointer shrink-0 inspector-thumb",
-                        active? && "border-[#111]",
-                        !active? and compare? && "border-[#b94900]",
-                        !active? and !compare? && "border-[#d6d3cc]"
-                      ]}
-                    >
+              <div class="flex flex-1 min-h-0">
+                <%!-- Stage column --%>
+                <div class="flex-1 min-w-0 flex flex-col px-5 py-4 overflow-y-auto">
+                  <div
+                    id="inspector-stage"
+                    phx-hook=".LoupeStage"
+                    data-active-url={(f && f.url) || ""}
+                    data-zoom={st.zoom}
+                    class="relative flex-1 min-h-[260px] bg-[#0d0d0d] border border-[#d6d3cc] overflow-hidden cursor-crosshair"
+                  >
+                    <%= for {fr, i} <- Enum.with_index(frames) do %>
                       <img
                         src={fr.url}
                         draggable="false"
-                        class={[
-                          "block object-cover",
-                          active? && "opacity-100",
-                          !active? && "opacity-70"
-                        ]}
-                        style="width: 84px; height: 56px;"
+                        class="absolute inset-0 w-full h-full object-contain"
+                        style={"opacity: #{if i == st.active, do: 1, else: 0}; transition: opacity .1s;"}
                       />
-                      <span class="absolute top-0.5 left-0.5 font-mono text-[9px] text-white bg-black/60 px-1">
-                        {i + 1}
+                    <% end %>
+
+                    <%!-- Active frame badge --%>
+                    <div class="absolute top-3 left-3 flex items-center gap-2.5 bg-[#111]/80 px-3 py-1.5 z-10">
+                      <span class="font-sans uppercase tracking-[0.24em] text-[9px] font-semibold text-white">
+                        Frame {st.active + 1}
                       </span>
-                      <%= if keeper? do %>
-                        <span class="absolute top-0.5 right-0.5 w-[7px] h-[7px] bg-[#0f7d55] rounded-full"></span>
+                      <%= if f do %>
+                        <span class="font-mono text-[11px] text-[#d6d6d6] truncate max-w-[260px]">
+                          {Path.basename(f.file_path)}
+                        </span>
                       <% end %>
+                    </div>
+
+                    <%!-- A/B compare flag --%>
+                    <%= if is_integer(st.compare) do %>
+                      <div class="absolute top-3 right-3 bg-[#b94900] px-2.5 py-1.5 z-10">
+                        <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-white">
+                          A/B · {st.active + 1} ⇄ {st.compare + 1}
+                        </span>
+                      </div>
+                    <% end %>
+
+                    <%!-- Loupe (positioned + styled by the LoupeStage hook) --%>
+                    <div
+                      id="inspector-loupe"
+                      class="pointer-events-none absolute rounded-full border-2 border-white opacity-0 z-20"
+                      style="width: 190px; height: 190px; box-shadow: 0 8px 30px rgba(0,0,0,0.5); background-repeat: no-repeat;"
+                    >
+                    </div>
+                    <%!-- Zoom badge — corner-pinned to the stage so it stays
+                       readable regardless of where the loupe is. --%>
+                    <div
+                      id="inspector-zoom-badge"
+                      class="absolute bottom-3 right-3 z-10 opacity-0 transition-opacity duration-100 font-mono text-[10px] text-white bg-[#111]/80 px-2 py-1"
+                    >
+                      {:erlang.float_to_binary(st.zoom * 1.0, decimals: 1)}×
+                    </div>
+                  </div>
+
+                  <%!-- Controls under stage --%>
+                  <div class="flex items-center gap-3 mt-3 flex-wrap">
+                    <button
+                      phx-click="flip"
+                      class="font-sans uppercase tracking-[0.16em] text-[11px] font-bold px-4 py-2 border border-[#111] bg-white text-[#111] cursor-pointer"
+                    >
+                      ⟲ Flip
                     </button>
-                  <% end %>
-                </div>
-              </div>
-
-              <%!-- Right ledger --%>
-              <div class="w-[320px] shrink-0 border-l border-[#d6d3cc] bg-[#fcfbf9] px-4.5 py-4 flex flex-col overflow-y-auto" style="padding-left: 18px; padding-right: 18px;">
-                <span class="font-sans uppercase tracking-[0.28em] text-[9px] font-semibold text-[#7a7a7a] mb-3 block">
-                  <%= if is_integer(st.compare), do: "A / B", else: "Active vs keeper" %>
-                </span>
-
-                <%!-- Two-column compare header --%>
-                <div class="flex border-t-2 border-[#111] border-b border-[#e7e5e0]">
-                  <div class="flex-1 py-2 text-center bg-[#eaf4ee]/30">
-                    <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#111]">
-                      Active · {st.active + 1}
-                    </span>
-                  </div>
-                  <div class="flex-1 py-2 text-center border-l border-[#e7e5e0]">
-                    <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#7a7a7a]">
-                      vs · {other_idx + 1}
-                    </span>
-                  </div>
-                </div>
-
-                <% rows =
-                  for {key, label, short} <- [
-                        {:sharpness_score, "Sharpness", "Sharp"},
-                        {:exposure_score, "Exposure", "Expo"},
-                        {:technical_score, "Technical", "Tech"},
-                        {:preference_score, "Preference", "Pref"}
-                      ] do
-                    av = f && Map.get(f, key)
-                    bv = other && Map.get(other, key)
-
-                    %{
-                      key: key,
-                      label: label,
-                      short: short,
-                      av: av,
-                      bv: bv,
-                      delta: if(is_integer(av) and is_integer(bv), do: av - bv, else: nil),
-                      tied?: is_integer(av) and is_integer(bv) and av == bv,
-                      a_lead: is_integer(av) and (is_nil(bv) or av > bv),
-                      b_lead: is_integer(bv) and (is_nil(av) or bv > av)
-                    }
-                  end %>
-                <% ties = Enum.filter(rows, & &1.tied?) %>
-                <% diffs = Enum.reject(rows, & &1.tied?) %>
-
-                <%!-- Compact tie summary — only when ≥2 metrics agree, otherwise
-                     a single "tie" is just rendered inline below. --%>
-                <%= if length(ties) >= 2 do %>
-                  <div class="flex justify-between items-baseline py-2.5 border-b border-[#e7e5e0]">
-                    <span class="font-sans uppercase tracking-[0.2em] text-[8.5px] font-semibold text-[#7a7a7a]">
-                      {ties |> Enum.map(& &1.short) |> Enum.join("/")} tied
-                    </span>
-                    <span class="font-mono text-[10px] text-[#b94900]">
-                      at {ties |> Enum.map(& &1.av) |> Enum.uniq() |> Enum.join("/")}
-                    </span>
-                  </div>
-                <% end %>
-
-                <%!-- Differing metrics — full comparison bars --%>
-                <%= for row <- if(length(ties) >= 2, do: diffs, else: rows) do %>
-                  <div class="py-2.5 border-b border-[#e7e5e0]">
-                    <div class="flex justify-between mb-1">
-                      <span class="font-sans uppercase tracking-[0.2em] text-[8.5px] font-semibold text-[#7a7a7a]">
-                        {row.label}
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#7a7a7a]">
+                        Zoom
                       </span>
-                      <%= cond do %>
-                        <% row.delta == 0 -> %>
-                          <span class="font-mono text-[9.5px] text-[#b94900]">tie</span>
-                        <% is_integer(row.delta) -> %>
-                          <span class="font-mono text-[9.5px] text-[#7a7a7a]">
-                            Δ {if row.delta > 0, do: "+", else: ""}{row.delta}
-                          </span>
-                        <% true -> %>
+                      <%= for z <- [2.0, 2.6, 4.0] do %>
+                        <button
+                          phx-click="set_zoom"
+                          phx-value-zoom={z}
+                          class={[
+                            "font-mono text-[11px] px-2 py-1 border border-[#d6d3cc] cursor-pointer",
+                            st.zoom == z && "bg-[#111] text-[#fcfbf9]",
+                            st.zoom != z && "bg-white text-[#111]"
+                          ]}
+                        >
+                          {:erlang.float_to_binary(z, decimals: 1)}×
+                        </button>
                       <% end %>
                     </div>
-                    <div class="flex gap-2.5">
-                      <.metric_bar value={row.av} leader={row.a_lead} compact />
-                      <.metric_bar value={row.bv} leader={row.b_lead} compact />
+                    <div class="flex-1"></div>
+                    <%= if f do %>
+                      <div class="shrink-0 w-[230px]">
+                        <.action_bar photo_id={f.id} />
+                      </div>
+                    <% end %>
+                  </div>
+
+                  <%!-- Filmstrip --%>
+                  <div class="flex gap-2 mt-3.5 overflow-x-auto pb-1">
+                    <%= for {fr, i} <- Enum.with_index(frames) do %>
+                      <% active? = i == st.active %>
+                      <% compare? = i == st.compare %>
+                      <% keeper? = i == 0 %>
+                      <button
+                        phx-click="set_active"
+                        phx-value-index={i}
+                        title={if(keeper?, do: "suggested keeper · ", else: "") <> "click to view · shift-click to pin A/B"}
+                        data-index={i}
+                        class={[
+                          "relative p-0 border-2 bg-[#0f0f0f] cursor-pointer shrink-0 inspector-thumb",
+                          active? && "border-[#111]",
+                          (!active? and compare?) && "border-[#b94900]",
+                          (!active? and !compare?) && "border-[#d6d3cc]"
+                        ]}
+                      >
+                        <img
+                          src={fr.url}
+                          draggable="false"
+                          class={[
+                            "block object-cover",
+                            active? && "opacity-100",
+                            !active? && "opacity-70"
+                          ]}
+                          style="width: 84px; height: 56px;"
+                        />
+                        <span class="absolute top-0.5 left-0.5 font-mono text-[9px] text-white bg-black/60 px-1">
+                          {i + 1}
+                        </span>
+                        <%= if keeper? do %>
+                          <span class="absolute top-0.5 right-0.5 w-[7px] h-[7px] bg-[#0f7d55] rounded-full">
+                          </span>
+                        <% end %>
+                      </button>
+                    <% end %>
+                  </div>
+                </div>
+
+                <%!-- Right ledger --%>
+                <div
+                  class="w-[320px] shrink-0 border-l border-[#d6d3cc] bg-[#fcfbf9] px-4.5 py-4 flex flex-col overflow-y-auto"
+                  style="padding-left: 18px; padding-right: 18px;"
+                >
+                  <span class="font-sans uppercase tracking-[0.28em] text-[9px] font-semibold text-[#7a7a7a] mb-3 block">
+                    {if is_integer(st.compare), do: "A / B", else: "Active vs keeper"}
+                  </span>
+
+                  <%!-- Two-column compare header --%>
+                  <div class="flex border-t-2 border-[#111] border-b border-[#e7e5e0]">
+                    <div class="flex-1 py-2 text-center bg-[#eaf4ee]/30">
+                      <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#111]">
+                        Active · {st.active + 1}
+                      </span>
+                    </div>
+                    <div class="flex-1 py-2 text-center border-l border-[#e7e5e0]">
+                      <span class="font-sans uppercase tracking-[0.2em] text-[9px] font-semibold text-[#7a7a7a]">
+                        vs · {other_idx + 1}
+                      </span>
                     </div>
                   </div>
-                <% end %>
 
-                <%!-- Rating + time row --%>
-                <div class="flex gap-2.5 py-2.5 border-b border-[#e7e5e0]">
-                  <div class="flex-1 text-[#111] text-[12px] leading-none tracking-[1px]">
-                    <%= if f && f.user_rating, do: String.duplicate("★", f.user_rating) <> String.duplicate("☆", 5 - f.user_rating), else: "☆☆☆☆☆" %>
-                  </div>
-                  <div class="flex-1 text-[#111] text-[12px] leading-none tracking-[1px]">
-                    <%= if other && other.user_rating, do: String.duplicate("★", other.user_rating) <> String.duplicate("☆", 5 - other.user_rating), else: "☆☆☆☆☆" %>
-                  </div>
-                </div>
-                <div class="flex gap-2.5 py-2.5">
-                  <div class="flex-1 font-mono text-[11px] text-[#7a7a7a]">
-                    {f && format_capture_time(f.captured_at)}
-                  </div>
-                  <div class="flex-1 font-mono text-[11px] text-[#7a7a7a]">
-                    {other && format_capture_time(other.captured_at)}
-                  </div>
-                </div>
+                  <% rows =
+                    for {key, label, short} <- [
+                          {:sharpness_score, "Sharpness", "Sharp"},
+                          {:exposure_score, "Exposure", "Expo"},
+                          {:technical_score, "Technical", "Tech"},
+                          {:preference_score, "Preference", "Pref"}
+                        ] do
+                      av = f && Map.get(f, key)
+                      bv = other && Map.get(other, key)
 
-                <%!-- Reason + tip --%>
-                <div class="mt-auto pt-3">
-                  <.reason_chip reason={reason} class="w-full box-border" />
-                  <p class="font-serif text-[12.5px] text-[#7a7a7a] leading-relaxed mt-3">
-                    <b class="text-[#111]">Shift-click</b>
-                    any thumbnail to pin it as the A/B partner, then
-                    <b class="text-[#111]">Flip</b>
-                    to toggle between just those two.
-                  </p>
+                      %{
+                        key: key,
+                        label: label,
+                        short: short,
+                        av: av,
+                        bv: bv,
+                        delta: if(is_integer(av) and is_integer(bv), do: av - bv, else: nil),
+                        tied?: is_integer(av) and is_integer(bv) and av == bv,
+                        a_lead: is_integer(av) and (is_nil(bv) or av > bv),
+                        b_lead: is_integer(bv) and (is_nil(av) or bv > av)
+                      }
+                    end %>
+                  <% ties = Enum.filter(rows, & &1.tied?) %>
+                  <% diffs = Enum.reject(rows, & &1.tied?) %>
+
+                  <%!-- Compact tie summary — only when ≥2 metrics agree, otherwise
+                     a single "tie" is just rendered inline below. --%>
+                  <%= if length(ties) >= 2 do %>
+                    <div class="flex justify-between items-baseline py-2.5 border-b border-[#e7e5e0]">
+                      <span class="font-sans uppercase tracking-[0.2em] text-[8.5px] font-semibold text-[#7a7a7a]">
+                        {ties |> Enum.map(& &1.short) |> Enum.join("/")} tied
+                      </span>
+                      <span class="font-mono text-[10px] text-[#b94900]">
+                        at {ties |> Enum.map(& &1.av) |> Enum.uniq() |> Enum.join("/")}
+                      </span>
+                    </div>
+                  <% end %>
+
+                  <%!-- Differing metrics — full comparison bars --%>
+                  <%= for row <- if(length(ties) >= 2, do: diffs, else: rows) do %>
+                    <div class="py-2.5 border-b border-[#e7e5e0]">
+                      <div class="flex justify-between mb-1">
+                        <span class="font-sans uppercase tracking-[0.2em] text-[8.5px] font-semibold text-[#7a7a7a]">
+                          {row.label}
+                        </span>
+                        <%= cond do %>
+                          <% row.delta == 0 -> %>
+                            <span class="font-mono text-[9.5px] text-[#b94900]">tie</span>
+                          <% is_integer(row.delta) -> %>
+                            <span class="font-mono text-[9.5px] text-[#7a7a7a]">
+                              Δ {if row.delta > 0, do: "+", else: ""}{row.delta}
+                            </span>
+                          <% true -> %>
+                        <% end %>
+                      </div>
+                      <div class="flex gap-2.5">
+                        <.metric_bar value={row.av} leader={row.a_lead} compact />
+                        <.metric_bar value={row.bv} leader={row.b_lead} compact />
+                      </div>
+                    </div>
+                  <% end %>
+
+                  <%!-- Rating + time row --%>
+                  <div class="flex gap-2.5 py-2.5 border-b border-[#e7e5e0]">
+                    <div class="flex-1 text-[#111] text-[12px] leading-none tracking-[1px]">
+                      {if f && f.user_rating,
+                        do:
+                          String.duplicate("★", f.user_rating) <>
+                            String.duplicate("☆", 5 - f.user_rating),
+                        else: "☆☆☆☆☆"}
+                    </div>
+                    <div class="flex-1 text-[#111] text-[12px] leading-none tracking-[1px]">
+                      {if other && other.user_rating,
+                        do:
+                          String.duplicate("★", other.user_rating) <>
+                            String.duplicate("☆", 5 - other.user_rating),
+                        else: "☆☆☆☆☆"}
+                    </div>
+                  </div>
+                  <div class="flex gap-2.5 py-2.5">
+                    <div class="flex-1 font-mono text-[11px] text-[#7a7a7a]">
+                      {f && format_capture_time(f.captured_at)}
+                    </div>
+                    <div class="flex-1 font-mono text-[11px] text-[#7a7a7a]">
+                      {other && format_capture_time(other.captured_at)}
+                    </div>
+                  </div>
+
+                  <%!-- Reason + tip --%>
+                  <div class="mt-auto pt-3">
+                    <.reason_chip reason={reason} class="w-full box-border" />
+                    <p class="font-serif text-[12.5px] text-[#7a7a7a] leading-relaxed mt-3">
+                      <b class="text-[#111]">Shift-click</b>
+                      any thumbnail to pin it as the A/B partner, then <b class="text-[#111]">Flip</b>
+                      to toggle between just those two.
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
-      <% end %>
+        <% end %>
+      </div>
     </div>
     """
   end

@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/v1", tags=["Ingestion"])
 
 
 @router.post("/convert", response_model=ConvertResponse)
-async def convert_file(file: UploadFile = File(...)):
+def convert_file(file: UploadFile = File(...)):
     """Convert an uploaded source image to a resized JPEG + scores.
 
     Receives the source bytes as a multipart upload (the orchestrator reads
@@ -27,7 +27,8 @@ async def convert_file(file: UploadFile = File(...)):
     user's photo library. The filename carries the extension used to pick the
     RAW vs PIL decode path.
     """
-    data = await file.read()
+    # Sync on purpose: decoding is CPU-bound, so it belongs in a thread.
+    data = file.file.read()
     try:
         return convert_domain.convert(data, file.filename or "")
     except Exception as e:

@@ -518,7 +518,10 @@ defmodule OrchestratorWeb.ReviewLive do
                 <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-1">
                   Subject
                 </p>
-                <p class="font-serif text-base text-[#fcfbf9] leading-snug">{photo.subject || "—"}</p>
+                <p class="font-serif text-base text-[#fcfbf9] leading-snug">
+                  {photo.subject ||
+                    if(photo.curation_status == "pending", do: "describing…", else: "—")}
+                </p>
               </div>
 
               <%= if photo.artistic_mood do %>

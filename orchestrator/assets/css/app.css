@@ -91,6 +91,22 @@
   --noise: 0;
 }
 
+/* Fineshyt palette. Pastels are for controls and status, never behind or
+   beside a photo at size: strong color there changes how the photo looks. */
+@theme {
+  --color-ink: #35262e;      /* text, a plum near-black */
+  --color-ink-soft: #7d6470; /* secondary text */
+  --color-paper: #fffbfb;
+  --color-line: #f0dfe4;
+  --color-kitty: #ffb3c6;    /* primary actions */
+  --color-kitty-soft: #ffe6ec;
+  --color-cinna: #8ecdf0;    /* progress, info */
+  --color-cinna-soft: #e3f4fd;
+  --color-kuromi: #6b559c;   /* matches */
+  --color-purin: #ffdf80;    /* picks and stars */
+  --color-keroppi: #2f7d4f;  /* keep */
+}
+
 /* Add variants based on LiveView classes */
 @custom-variant phx-click-loading (.phx-click-loading&, .phx-click-loading &);
 @custom-variant phx-submit-loading (.phx-submit-loading&, .phx-submit-loading &);
