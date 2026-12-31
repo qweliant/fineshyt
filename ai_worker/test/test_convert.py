@@ -9,6 +9,7 @@ from PIL import Image
 
 from fineshyt_ai.domain import convert, curate
 from fineshyt_ai.imaging.convert import unique_output_path
+from fineshyt_ai.imaging.exif import extract_captured_at
 from fineshyt_ai.transports.http.app import app
 
 
@@ -29,6 +30,30 @@ def test_convert_endpoint_accepts_an_upload(tmp_path, monkeypatch):
     res = TestClient(app).post("/api/v1/convert", files={"file": ("a.jpg", jpeg())})
     assert res.status_code == 200
     assert Image.open(res.json()["jpeg_path"]).size == (64, 48)
+
+
+def test_convert_endpoint_accepts_a_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(convert, "STATIC_UPLOADS_DIR", tmp_path / "out")
+    source = tmp_path / "été 1.jpg"
+    source.write_bytes(jpeg())
+
+    def post(path):
+        return TestClient(app).post("/api/v1/convert", data={"path": str(path)})
+
+    res = post(source)
+    assert res.status_code == 200
+    assert Image.open(res.json()["jpeg_path"]).size == (64, 48)
+    # What tells the orchestrator to upload instead.
+    assert post(tmp_path / "missing.jpg").status_code == 404
+
+
+def test_the_date_is_when_the_photo_was_taken():
+    exif = Image.Exif()
+    exif[306] = "2026:12:01 10:00:00"  # Edited
+    exif.get_ifd(0x8769)[36867] = "2020:05:05 09:00:00"  # Taken
+    buf = BytesIO()
+    Image.new("RGB", (8, 8)).save(buf, "JPEG", exif=exif)
+    assert extract_captured_at(buf, ".jpg") == "2020-05-05T09:00:00"
 
 
 def test_failed_save_leaves_no_empty_file(tmp_path, monkeypatch):

@@ -22,8 +22,10 @@ def extract_captured_at(fp: BinaryIO, ext: str) -> str | None:
             return None
         img = Image.open(fp)
         exif = img.getexif()
-        # Tag 36867 = DateTimeOriginal, tag 306 = DateTime (fallback).
-        raw_dt = exif.get(36867) or exif.get(306)
+        # When the photo was taken (DateTimeOriginal) lives in the Exif
+        # sub-section. DateTime is when the file was last changed, so it's
+        # only better than nothing.
+        raw_dt = exif.get_ifd(0x8769).get(36867) or exif.get(36867) or exif.get(306)
         if not raw_dt or not isinstance(raw_dt, str):
             return None
         dt = datetime.strptime(raw_dt.strip(), "%Y:%m:%d %H:%M:%S")

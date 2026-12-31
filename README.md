@@ -94,7 +94,7 @@ Two services plus infrastructure, decoupled by a SQLite-backed job queue (Oban's
 - `BurstDetectionWorker` → near-duplicate grouping
 - `LocalBatchImportWorker` → directory walk
 
-**2. AI Worker ([ai_worker/src/fineshyt_ai/](ai_worker/src/fineshyt_ai/))** — Python / FastAPI / Instructor / open_clip / scikit-learn. Stateless inference service split along a transport/domain seam: every ML op is a plain function in `domain/`, and `transports/http/` is the thin FastAPI layer that marshals them. Filesystem-independent — `/convert`, `/curate`, and `/embed` all take uploaded bytes, so the worker needs no access to the photo library (which matters when photos live on a drive Docker can't mount). LLM-agnostic via `LLM_BASE_URL` — the desktop shell points it at a local `llama-server` (Qwen2.5-Omni); the compose path can use Claude / HuggingFace / any OpenAI-compatible endpoint. Holds CLIP (ViT-L-14, 768-dim) in process memory and a pickled Ridge preference model at `~/.fineshyt/preference_model.pkl`.
+**2. AI Worker ([ai_worker/src/fineshyt_ai/](ai_worker/src/fineshyt_ai/))** — Python / FastAPI / Instructor / open_clip / scikit-learn. Stateless inference service split along a transport/domain seam: every ML op is a plain function in `domain/`, and `transports/http/` is the thin FastAPI layer that marshals them. `/curate` and `/embed` take uploaded bytes. `/convert` takes a path, which is quicker for large TIFFs, or uploaded bytes when the worker can't see the photo (which matters when photos live on a drive Docker can't mount). LLM-agnostic via `LLM_BASE_URL` — the desktop shell points it at a local `llama-server` (Qwen2.5-Omni); the compose path can use Claude / HuggingFace / any OpenAI-compatible endpoint. Holds CLIP (ViT-L-14, 768-dim) in process memory and a pickled Ridge preference model at `~/.fineshyt/preference_model.pkl`.
 
 **3. Infrastructure:** SQLite database file (WAL mode), on-disk JPEGs under `priv/static/uploads/`. No containers — since C4 the ai_worker ships as a PyApp launcher, so the native paths (dev, release, bundled app) touch Docker nowhere.
 
@@ -126,7 +126,7 @@ Elixir ↔ Python, HTTP + JSON, all POST:
 
 | Endpoint                    | Input                                           | Output                                                 | Caller                                             |
 |-----------------------------|-------------------------------------------------|--------------------------------------------------------|----------------------------------------------------|
-| `/api/v1/convert`           | multipart `file`                                | `{jpeg_path, sharpness, exposure, captured_at}`        | `ConversionWorker`                                 |
+| `/api/v1/convert`           | form `path`, or multipart `file`                | `{jpeg_path, sharpness, exposure, captured_at}`        | `ConversionWorker`                                 |
 | `/api/v1/curate`            | multipart `file`                                | `PhotoMetadata`                                        | `AiCurationWorker`                                 |
 | `/api/v1/embed`             | multipart `file`                                | `{embedding[768], model, dim}`                         | `EmbeddingWorker`                                  |
 | `/api/v1/preference/train`  | `{samples[{embedding, rating}], min_samples}`   | `{model_version, n_samples, train_r2}`                 | `PreferenceTrainWorker`                            |

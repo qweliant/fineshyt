@@ -18,10 +18,9 @@ from fineshyt_ai.schemas.convert import ConvertResponse, ExifResponse, QualitySc
 def convert(data: bytes, filename: str, rotate: int | None = None) -> ConvertResponse:
     """Open → score → resize → write JPEG → return the new path + scores.
 
-    Takes the source bytes + original filename (uploaded by the orchestrator)
-    rather than a path, so the source file never needs to be readable from
-    inside this container — it may live on a drive Docker can't bind-mount.
-    The filename's extension drives RAW-vs-PIL backend selection.
+    Takes bytes because the source may be a RAW's embedded preview, or live on
+    a drive Docker can't bind-mount. The filename's extension drives
+    RAW-vs-PIL backend selection.
 
     Quality scoring runs on the full-resolution source before downsize —
     the 1440 JPEG has already lost the high-frequency detail that

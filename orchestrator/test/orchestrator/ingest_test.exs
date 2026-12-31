@@ -47,6 +47,36 @@ defmodule Orchestrator.IngestTest do
   defp run_description(photo, opts \\ []),
     do: perform_job(AiCurationWorker, %{"file_path" => photo.file_path, "ref" => "ref"}, opts)
 
+  test "a photo is converted by path, or uploaded if Python can't see it",
+       %{tmp_dir: dir} = ctx do
+    ok = {200, %{"jpeg_path" => ctx.jpeg, "captured_at" => "2020-05-05T09:00:00"}}
+    test = self()
+    [seen, unseen] = for name <- ["été 1.TIF", "b.TIF"], do: Path.join(dir, name)
+    for path <- [seen, unseen], do: File.write!(path, "tiff")
+
+    FakeAiWorker.start(%{
+      "/api/v1/convert" => fn
+        %{"path" => ^seen} ->
+          ok
+
+        %{"path" => _} ->
+          {404, %{"detail" => "File not found"}}
+
+        %{"file" => file} ->
+          send(test, {:upload, file.filename, File.read!(file.path)})
+          ok
+      end
+    })
+
+    assert :ok = perform_job(ConversionWorker, %{"file_path" => seen, "ref" => "ref"})
+    refute_received {:upload, _, _}
+    assert [%{captured_at: ~N[2020-05-05 09:00:00]}] = Orchestrator.Repo.all(Photo)
+
+    Orchestrator.Repo.delete_all(Photo)
+    assert :ok = perform_job(ConversionWorker, %{"file_path" => unseen, "ref" => "ref"})
+    assert_received {:upload, "b.TIF", "tiff"}
+  end
+
   test "a converted photo can be seen, rated and scored before it is described", ctx do
     FakeAiWorker.start(%{
       "/api/v1/convert" =>

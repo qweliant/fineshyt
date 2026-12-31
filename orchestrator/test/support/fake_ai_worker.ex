@@ -1,11 +1,23 @@
 defmodule Orchestrator.FakeAiWorker do
-  @moduledoc "Stands in for the Python service. `replies` maps a path to `{status, body}`."
+  @moduledoc """
+  Stands in for the Python service. `replies` maps a path to `{status, body}`,
+  or to a function that gets the request's params and returns one.
+  """
 
   import ExUnit.Callbacks
 
+  defp parse(conn) do
+    opts = Plug.Parsers.init(parsers: [:multipart, :json], json_decoder: Jason, pass: ["*/*"])
+    Plug.Parsers.call(conn, opts).params
+  end
+
   def start(replies) do
     plug = fn conn, _opts ->
-      {status, body} = Map.fetch!(replies, conn.request_path)
+      {status, body} =
+        case Map.fetch!(replies, conn.request_path) do
+          reply when is_function(reply) -> conn |> parse() |> reply.()
+          reply -> reply
+        end
 
       conn
       |> Plug.Conn.put_resp_content_type("application/json")

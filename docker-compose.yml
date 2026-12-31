@@ -82,8 +82,8 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # The ai_worker is filesystem-independent w.r.t. the user's photo
-      # library: /convert and /curate receive source bytes as multipart
+      # The ai_worker doesn't need the user's photo library: when it can't
+      # see a photo, /convert and /curate receive its bytes as multipart
       # uploads (the orchestrator reads the originals off disk and streams
       # them), and /embed reads the converted JPEG back out of this shared
       # uploads volume. So no PHOTO_LIBRARY bind-mount is needed here — which

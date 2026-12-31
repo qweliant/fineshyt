@@ -18,23 +18,36 @@ router = APIRouter(prefix="/api/v1", tags=["Ingestion"])
 
 
 @router.post("/convert", response_model=ConvertResponse)
-def convert_file(file: UploadFile = File(...), rotate: int | None = Form(default=None)):
-    """Convert an uploaded source image to a resized JPEG + scores.
+def convert_file(
+    file: UploadFile | None = File(default=None),
+    path: str | None = Form(default=None),
+    rotate: int | None = Form(default=None),
+):
+    """Convert a source image to a resized JPEG + scores.
 
-    Receives the source bytes as a multipart upload (the orchestrator reads
-    the original off disk — which may be a drive Docker can't mount — and
-    streams it here) so this container never needs filesystem access to the
-    user's photo library. The filename carries the extension used to pick the
-    RAW vs PIL decode path.
+    Takes either `path`, or the bytes as a multipart upload. The path is much
+    quicker for large TIFFs, but under Docker the photo may be on a drive this
+    container can't see. That's a 404, and the orchestrator uploads instead.
+    The file name's extension picks the RAW vs PIL decode path.
     """
     # Sync on purpose: decoding is CPU-bound, so it belongs in a thread.
-    data = file.file.read()
+    if path is not None:
+        source = Path(path)
+        if not source.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        name = source.name
+    elif file is not None:
+        name = file.filename or ""
+    else:
+        raise HTTPException(status_code=422, detail="Send a path or a file")
+
     try:
-        return convert_domain.convert(data, file.filename or "", rotate)
+        data = source.read_bytes() if path is not None else file.file.read()
+        return convert_domain.convert(data, name, rotate)
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=error_detail("convert", e, filename=file.filename),
+            detail=error_detail("convert", e, filename=name),
         )
 
 
