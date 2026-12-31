@@ -1393,8 +1393,13 @@ fn log_tail(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Tests run in parallel, and one could be handed the port another has
+    /// just let go of and expects to be free.
+    static PORTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn pick_port_avoids_a_busy_port() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = busy.local_addr().unwrap().port();
         assert!(!port_is_free(port));
@@ -1405,6 +1410,7 @@ mod tests {
 
     #[test]
     fn waiting_succeeds_on_listen_and_stops_on_tick_error_or_missing_child() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let me = std::env::current_exe().unwrap();
