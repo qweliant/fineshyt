@@ -115,6 +115,13 @@ const LLAMA_SERVER_BUNDLED: &str = "bin/llama/llama-server.exe";
 #[cfg(not(target_os = "windows"))]
 const LLAMA_SERVER_BUNDLED: &str = "bin/llama/llama-server";
 
+const REOPEN_HELP: &str = "Close Fineshyt and open it again. If this keeps happening, \
+    copy the error report and send it to the developer.";
+const REINSTALL_HELP: &str = "Reinstall Fineshyt. If this keeps happening, copy the error \
+    report and send it to the developer.";
+const DATA_HELP: &str = "Check that your disk isn't full, then open Fineshyt again. If this \
+    keeps happening, copy the error report and send it to the developer.";
+
 /// Tauri-managed state: child processes we own and need to clean up on
 /// quit. None until we successfully spawn each one.
 struct OrchestratorChild(Mutex<Option<Child>>);
@@ -129,11 +136,21 @@ struct InstanceLock(Mutex<Option<File>>);
 /// is registered — Tauri's `emit` is fire-and-forget, so without this, the
 /// fastest failure paths (e.g. llama-server not found) drop the event on
 /// the floor and the splash spins forever.
+/// What the error screen shows. `title` and `help` are for the person using
+/// the app; `report` is what they copy and send when that isn't enough.
+#[derive(Clone, serde::Serialize)]
+struct Failure {
+    title: String,
+    help: String,
+    summary: String,
+    report: String,
+}
+
 #[derive(Default, Clone, serde::Serialize)]
 struct StartupState {
     phase_label: Option<String>,
     phase_detail: Option<String>,
-    failure: Option<String>,
+    failure: Option<Failure>,
     ready: bool,
 }
 
@@ -144,6 +161,20 @@ fn get_startup_state(state: tauri::State<'_, StartupStateLock>) -> StartupState 
     state.0.lock().unwrap().clone()
 }
 
+/// Show the logs folder in Explorer / Finder / the file manager.
+#[tauri::command]
+fn open_logs(app: AppHandle) -> Result<(), String> {
+    let dir = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    Command::new(opener).arg(dir).spawn().map(drop).map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(OrchestratorChild(Mutex::new(None)))
@@ -151,7 +182,7 @@ fn main() {
         .manage(AiWorkerChild(Mutex::new(None)))
         .manage(InstanceLock(Mutex::new(None)))
         .manage(StartupStateLock(Mutex::new(StartupState::default())))
-        .invoke_handler(tauri::generate_handler![get_startup_state])
+        .invoke_handler(tauri::generate_handler![get_startup_state, open_logs])
         .setup(|app| {
             let app_handle = app.handle().clone();
             std::thread::spawn(move || run_startup_pipeline(&app_handle));
@@ -178,13 +209,13 @@ fn run_startup_pipeline(app: &AppHandle) {
     let repo = match repo_root() {
         Ok(p) => p,
         Err(e) => {
-            emit_failure(app, format!("couldn't find repo root: {e}"));
+            emit_failure(app, "Fineshyt couldn't start", REOPEN_HELP, &e);
             return;
         }
     };
 
     if let Err(e) = preflight(app) {
-        emit_failure(app, e);
+        emit_failure(app, "Fineshyt can't start yet", &e, "");
         return;
     }
     let ports = match pick_port(AI_WORKER_PORT)
@@ -192,7 +223,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     {
         Ok(p) => p,
         Err(e) => {
-            emit_failure(app, format!("Couldn't find a free local port: {e}"));
+            emit_failure(app, "Fineshyt couldn't start", REOPEN_HELP, &format!("No free local port: {e}"));
             return;
         }
     };
@@ -221,15 +252,7 @@ fn run_startup_pipeline(app: &AppHandle) {
             *app.state::<AiWorkerChild>().0.lock().unwrap() = Some(child);
         }
         Err(e) => {
-            emit_failure(
-                app,
-                format!(
-                    "Couldn't start the ai_worker.\n\n\
-                     Build the PyApp launcher once with `make ai-worker-launcher` \
-                     from the repo root, then re-launch.\n\n\
-                     Underlying error:\n{e}"
-                ),
-            );
+            emit_failure(app, "The photo analysis service couldn't start", REOPEN_HELP, &e);
             return;
         }
     }
@@ -250,13 +273,7 @@ fn run_startup_pipeline(app: &AppHandle) {
             *app.state::<LlamaServerChild>().0.lock().unwrap() = Some(child);
         }
         Err(e) => {
-            emit_failure(
-                app,
-                format!(
-                    "Couldn't start llama-server, the local vision LLM.\n\n\
-                     Underlying error:\n{e}"
-                ),
-            );
+            emit_failure(app, "The vision model couldn't start", REOPEN_HELP, &e);
             return;
         }
     }
@@ -286,7 +303,13 @@ fn run_startup_pipeline(app: &AppHandle) {
         within(elapsed, AI_WORKER_TIMEOUT)
     });
     if let Err(e) = result {
-        emit_failure(app, format!("The AI worker didn't start.\n\n{e}"));
+        // Both services are watched here, so name the one that failed.
+        let title = if check_alive(&llama.0, "llama-server").is_err() {
+            "The vision model couldn't start"
+        } else {
+            "The photo analysis service couldn't start"
+        };
+        emit_failure(app, title, REOPEN_HELP, &e);
         return;
     }
 
@@ -314,7 +337,7 @@ fn run_startup_pipeline(app: &AppHandle) {
             .map_err(|_| "The model download has stalled. Check the connection and re-launch.".into())
     });
     if let Err(e) = result {
-        emit_failure(app, format!("The vision model didn't start.\n\n{e}"));
+        emit_failure(app, "The vision model couldn't start", REOPEN_HELP, &e);
         return;
     }
 
@@ -322,22 +345,12 @@ fn run_startup_pipeline(app: &AppHandle) {
     let release_bin = match resolve_resource(app, RELEASE_BIN_BUNDLED) {
         Ok(p) => p,
         Err(e) => {
-            emit_failure(app, format!("couldn't resolve release path: {e}"));
+            emit_failure(app, "Some of Fineshyt's files are missing", REINSTALL_HELP, &e);
             return;
         }
     };
     if !release_bin.is_file() {
-        emit_failure(
-            app,
-            format!(
-                "The Phoenix release isn't built yet.\n\n\
-                 Expected to find: {}\n\n\
-                 Build it once with `make release` from the repo root, \
-                 then re-launch Fineshyt. The first build takes a few \
-                 minutes; subsequent rebuilds are fast.",
-                release_bin.display()
-            ),
-        );
+        emit_failure(app, "Some of Fineshyt's files are missing", REINSTALL_HELP, &format!("Not found: {} (in development, run `make release`)", release_bin.display()));
         return;
     }
 
@@ -345,13 +358,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     let secret = match ensure_secret_key_base(app, &repo) {
         Ok(s) => s,
         Err(e) => {
-            emit_failure(
-                app,
-                format!(
-                    "Couldn't read or generate SECRET_KEY_BASE.\n\n\
-                     Underlying error:\n{e}"
-                ),
-            );
+            emit_failure(app, "Fineshyt couldn't open its data folder", DATA_HELP, &e);
             return;
         }
     };
@@ -359,29 +366,14 @@ fn run_startup_pipeline(app: &AppHandle) {
     let env = match release_env(app, &repo, &secret, ports) {
         Ok(e) => e,
         Err(e) => {
-            emit_failure(
-                app,
-                format!(
-                    "Couldn't resolve the orchestrator's data directories.\n\n\
-                     Underlying error:\n{e}"
-                ),
-            );
+            emit_failure(app, "Fineshyt couldn't open its data folder", DATA_HELP, &e);
             return;
         }
     };
 
     eprintln!("[fineshyt-desktop] startup: running orchestrator migrations");
     if let Err(e) = run_migrate(app, &repo, &env) {
-        emit_failure(
-            app,
-            format!(
-                "Orchestrator migrations failed.\n\n\
-                 The SQLite database file may not be writable, or the schema \
-                 is in a bad state. Check that DATABASE_PATH's directory is \
-                 writable.\n\n\
-                 Underlying error:\n{e}"
-            ),
-        );
+        emit_failure(app, "Fineshyt couldn't prepare its photo library", DATA_HELP, &e);
         return;
     }
 
@@ -390,10 +382,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     let child = match spawn_orchestrator(app, &repo, &env) {
         Ok(c) => c,
         Err(e) => {
-            emit_failure(
-                app,
-                format!("Couldn't spawn the orchestrator release.\n\n{e}"),
-            );
+            emit_failure(app, "The Fineshyt server couldn't start", REOPEN_HELP, &e);
             return;
         }
     };
@@ -409,7 +398,7 @@ fn run_startup_pipeline(app: &AppHandle) {
         within(elapsed, PHOENIX_TIMEOUT)
     });
     if let Err(e) = result {
-        emit_failure(app, format!("The Fineshyt server didn't start.\n\n{e}"));
+        emit_failure(app, "The Fineshyt server couldn't start", REOPEN_HELP, &e);
         return;
     }
 
@@ -718,25 +707,25 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16) -> Result<Child, 
         msg.to_string()
     })?;
 
-    let port_str = port.to_string();
     let mut cmd = quiet_command(&llama_bin);
     cmd.current_dir(spawn_cwd(repo, &llama_bin));
-    cmd.args([
-        "-hf",
-        LLAMA_MODEL_HF,
-        "--port",
-        &port_str,
-        "--host",
-        LLAMA_HOST,
-        "--no-jinja",
-        "-c",
-        "8192",
-    ]);
+    configure_llama(&mut cmd, port);
     cmd.env("LLAMA_CACHE", &cache_dir);
     attach_logs(app, &mut cmd, "llama-server");
 
     cmd.spawn()
         .map_err(|e| format!("couldn't spawn {}: {e}", llama_bin.display()))
+}
+
+/// Arguments for `llama-server`. They must be valid for the pinned build we
+/// bundle (`LLAMA_VERSION`), not just for a newer Homebrew one: an unknown
+/// flag makes it exit with code 1 before it does anything.
+fn configure_llama(cmd: &mut Command, port: u16) {
+    cmd.args(["-hf", LLAMA_MODEL_HF, "--host", LLAMA_HOST, "-c", "8192", "--port"]);
+    cmd.arg(port.to_string());
+    // Jinja off. The pinned build has no `--no-jinja` (it's off by default
+    // there) while newer ones default to on; both accept the env var.
+    cmd.env("LLAMA_ARG_JINJA", "0");
 }
 
 /// Find the `llama-server` binary, working around a macOS quirk:
@@ -1176,15 +1165,65 @@ fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
-fn emit_failure(app: &AppHandle, mut message: String) {
-    if let Some(dir) = log_path(app, "x").as_deref().and_then(Path::parent) {
-        message.push_str(&format!("\n\nLogs: {}", dir.display()));
+fn emit_failure(app: &AppHandle, title: &str, help: &str, detail: &str) {
+    let home = app.path().home_dir().ok();
+    let detail = redact_home(detail.trim(), home.as_deref());
+    let mut report = format!(
+        "Fineshyt error report\n\n{title}\n{detail}\n\nVersion: {} ({})\nSystem: {} {}\n",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GITHUB_REF_NAME").unwrap_or("local build"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    for name in ["llama-server", "ai_worker", "orchestrator"] {
+        // Absent in dev, where services log to the terminal.
+        if let Some(tail) = log_path(app, name).and_then(|p| log_tail(&p)) {
+            report.push_str(&format!("\n--- {name}.log ---\n{tail}\n"));
+        }
     }
-    eprintln!("[fineshyt-desktop] startup failed:\n{message}");
+    let failure = Failure {
+        title: title.into(),
+        help: help.into(),
+        summary: detail.lines().next().unwrap_or_default().into(),
+        report: redact_home(&report, home.as_deref()),
+    };
+    eprintln!("[fineshyt-desktop] startup failed:\n{}", failure.report);
     if let Some(state) = app.try_state::<StartupStateLock>() {
-        state.0.lock().unwrap().failure = Some(message.clone());
+        state.0.lock().unwrap().failure = Some(failure.clone());
     }
-    let _ = app.emit("services-failed", message);
+    let _ = app.emit("services-failed", failure);
+}
+
+/// Reports get pasted into chats and public issues, and the home folder
+/// usually contains the person's name.
+fn redact_home(text: &str, home: Option<&Path>) -> String {
+    match home.map(|h| h.to_string_lossy()) {
+        Some(home) if home.len() > 1 => text
+            .replace(&*home, "~")
+            .replace(&home.replace('\\', "/"), "~")
+            .replace(&home.replace('\\', "\\\\"), "~"),
+        _ => text.to_string(),
+    }
+}
+
+/// The last lines of a log. Progress bars redraw one line using `\r`; keep
+/// only the final state so they don't push the actual error out.
+fn log_tail(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_BYTES: u64 = 64 * 1024;
+    const MAX_LINES: usize = 40;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(MAX_BYTES))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split('\r').rfind(|part| !part.trim().is_empty()))
+        .map(|l| l.trim_end().chars().take(400).collect())
+        .collect();
+    (!lines.is_empty()).then(|| lines[lines.len().saturating_sub(MAX_LINES)..].join("\n"))
 }
 
 #[cfg(test)]
@@ -1225,6 +1264,44 @@ mod tests {
         let slot = Mutex::new(Some(exits));
         let err = wait_until_listening(&slot, "svc", port, |t| within(t, Duration::from_secs(20)));
         assert!(err.unwrap_err().contains("exited unexpectedly"));
+    }
+
+    /// `--version` exits during argument parsing, so this loads no model and
+    /// opens no port. Skipped when the runtime hasn't been staged, unless
+    /// `REQUIRE_LLAMA` is set (CI).
+    #[test]
+    fn bundled_llama_server_accepts_our_arguments() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../runtime")
+            .join(LLAMA_SERVER_BUNDLED);
+        if !bin.is_file() {
+            assert!(std::env::var_os("REQUIRE_LLAMA").is_none(), "{} is missing", bin.display());
+            return;
+        }
+        let mut cmd = Command::new(&bin);
+        configure_llama(&mut cmd, 1);
+        let out = cmd.arg("--version").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "llama-server rejected our arguments: {stderr}");
+    }
+
+    #[test]
+    fn log_tail_keeps_the_error_after_a_progress_bar() {
+        let path = std::env::temp_dir().join(format!("fineshyt-log-{}", std::process::id()));
+        assert_eq!(log_tail(&path), None);
+        let progress = "  1 4466M\r  2 4466M\r".repeat(5000);
+        std::fs::write(&path, format!("{progress}\r\nerror: invalid argument: --x\r\n")).unwrap();
+        assert_eq!(log_tail(&path).unwrap(), "  2 4466M\nerror: invalid argument: --x");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn reports_hide_the_home_folder() {
+        let home = Some(Path::new(r"C:\Users\sam"));
+        assert_eq!(redact_home(r"at C:\Users\sam\x", home), r"at ~\x");
+        assert_eq!(redact_home("at C:/Users/sam/x", home), "at ~/x");
+        assert_eq!(redact_home(r"at C:\\Users\\sam\\x", home), r"at ~\\x");
+        assert_eq!(redact_home("a/b", Some(Path::new("/"))), "a/b");
     }
 
     #[test]

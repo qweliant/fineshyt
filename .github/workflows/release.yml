@@ -122,6 +122,14 @@ jobs:
       - name: Stage llama-server runtime
         run: make desktop-stage-llama
 
+      # The bundled llama-server is older than Homebrew's. Fail here, not on a
+      # user's machine, if it rejects the arguments the app passes.
+      - name: Test desktop shell
+        working-directory: desktop/src-tauri
+        env:
+          REQUIRE_LLAMA: "1"
+        run: cargo test
+
       # The actual Tauri bundle. `cargo tauri build` reads tauri.conf.json,
       # produces the .app, signs (no-op without certs), and packages into .dmg.
       - name: Build Tauri bundle (.app + .dmg)
@@ -299,6 +307,15 @@ jobs:
           }
           Copy-Item -Path (Join-Path $serverExe.Directory.FullName "*") -Destination $dest -Recurse -Force
           Get-ChildItem $dest | Select-Object Name, Length
+
+      # The bundled llama-server is older than Homebrew's. Fail here, not on a
+      # user's machine, if it rejects the arguments the app passes.
+      - name: Test desktop shell
+        shell: bash
+        working-directory: desktop/src-tauri
+        env:
+          REQUIRE_LLAMA: "1"
+        run: cargo test
 
       - name: Build Tauri bundle (.msi + .exe)
         shell: bash

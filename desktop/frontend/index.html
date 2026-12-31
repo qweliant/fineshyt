@@ -27,7 +27,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: safe center;
     text-align: center;
     padding: 32px;
   }
@@ -83,20 +83,41 @@
     0%, 100% { opacity: 0.3; transform: scale(0.85); }
     50%      { opacity: 1;   transform: scale(1); }
   }
-  .error {
-    border-left: 3px solid var(--accent);
-    background: #fff7f0;
-    padding: 18px 22px;
-    margin: 24px auto 0;
-    max-width: 40em;
-    text-align: left;
-    font-family: "JetBrains Mono", "Menlo", monospace;
-    font-size: 0.85rem;
-    line-height: 1.6;
-    white-space: pre-wrap;
-    color: #5a1f00;
-    display: none;
+  .failure { display: none; width: 100%; max-width: 640px; text-align: left; }
+  .failure h2 {
+    font-family: "Inter", system-ui, sans-serif;
+    font-size: 1.75rem;
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+    margin: 0 0 12px;
   }
+  .failure p { font-size: 1.05rem; line-height: 1.6; margin: 0 0 16px; white-space: pre-wrap; user-select: text; overflow-wrap: anywhere; }
+  .failure .summary { color: var(--muted); font-size: 0.95rem; }
+  .failure .actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 28px 0; }
+  .failure button {
+    font: 600 0.9rem "Inter", system-ui, sans-serif;
+    padding: 12px 20px;
+    border: 1px solid var(--ink);
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .failure button.primary { background: var(--ink); color: var(--bg); }
+  .failure button:focus-visible, .failure summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .failure summary { cursor: pointer; font: 500 0.9rem "Inter", system-ui, sans-serif; color: var(--muted); }
+  .failure textarea {
+    width: 100%;
+    height: 240px;
+    margin-top: 12px;
+    padding: 14px;
+    border: 1px solid var(--line);
+    background: #f5f3ef;
+    color: var(--ink);
+    font: 0.78rem/1.5 "JetBrains Mono", Menlo, Consolas, monospace;
+    resize: vertical;
+  }
+  body.failed .splash { display: none; }
+  body.failed .failure { display: block; }
   .tips {
     margin: 40px auto 0;
     max-width: 36em;
@@ -116,19 +137,34 @@
 </head>
 <body>
   <span class="micro">fineshyt · archival system</span>
+  <div class="splash">
   <h1>FINE.<br/>SHYT.</h1>
 
   <p id="phase-label" class="phase-label">Booting</p>
   <p id="phase-detail" class="phase-detail">Resolving services…</p>
   <p id="meta" class="meta">elapsed 00:00</p>
   <div id="spinner" class="spinner"></div>
-  <pre id="error" class="error"></pre>
 
   <div id="tips" class="tips">
     <p><strong>While you wait —</strong> on a first launch, Fineshyt downloads a
     vision-language model (~6 GB) that runs entirely on your machine. Nothing
     is sent to a cloud service. Subsequent launches take about 30 seconds.</p>
   </div>
+  </div>
+
+  <section class="failure" role="alert">
+    <h2 id="failure-title"></h2>
+    <p id="failure-help"></p>
+    <p id="failure-summary" class="summary"></p>
+    <div class="actions">
+      <button id="copy-report" class="primary">Copy error report</button>
+      <button id="open-logs">Open logs folder</button>
+    </div>
+    <details id="failure-details">
+      <summary>Technical details</summary>
+      <textarea id="failure-report" readonly aria-label="Error report"></textarea>
+    </details>
+  </section>
 
   <script type="module">
     const PHOENIX_URL = "http://localhost:4000/";
@@ -139,8 +175,6 @@
     const $label = document.getElementById("phase-label");
     const $detail = document.getElementById("phase-detail");
     const $meta = document.getElementById("meta");
-    const $spinner = document.getElementById("spinner");
-    const $error = document.getElementById("error");
     const $tips = document.getElementById("tips");
 
     function fmtElapsed(ms) {
@@ -164,20 +198,31 @@
       if (detail !== undefined) $detail.textContent = detail || "";
     }
 
-    function showError(message) {
-      setPhase("Couldn't start fineshyt", "");
-      $spinner.classList.add("hidden");
-      $error.textContent = message;
-      $error.style.display = "block";
-      $tips.classList.remove("visible");
-      // Freeze the elapsed counter so the error screen doesn't keep ticking
-      // up minutes while the user tries to figure out what went wrong.
-      if (tickHandle) {
-        clearInterval(tickHandle);
-        tickHandle = null;
-      }
-      $meta.style.display = "none";
+    function showFailure({ title, help, summary, report }) {
+      clearInterval(tickHandle);
+      document.getElementById("failure-title").textContent = title;
+      document.getElementById("failure-help").textContent = help;
+      document.getElementById("failure-summary").textContent = summary;
+      document.getElementById("failure-report").value = report;
+      document.body.classList.add("failed");
     }
+
+    document.getElementById("copy-report").addEventListener("click", (e) => {
+      // Not navigator.clipboard: it isn't available on every platform's
+      // webview origin. Copying a selection is, but it has to be visible.
+      const $report = document.getElementById("failure-report");
+      document.getElementById("failure-details").open = true;
+      $report.focus();
+      $report.select();
+      e.target.textContent = document.execCommand("copy") ? "Copied" : "Press Ctrl/Cmd+C to copy";
+    });
+
+    document.getElementById("open-logs").addEventListener("click", (e) => {
+      window.__TAURI__.core.invoke("open_logs").catch((err) => {
+        console.warn("open_logs failed:", err);
+        e.target.textContent = "Couldn't open the folder";
+      });
+    });
 
     // Phoenix poll — once it answers on :4000, navigate. window.location.href
     // is bulletproof in WKWebView where Rust-side navigates have been flaky.
@@ -213,7 +258,7 @@
       });
 
       await listen("services-failed", (e) => {
-        showError(String(e.payload || "unknown error"));
+        showFailure(e.payload);
       });
 
       // Events are fire-and-forget, so any emitted before the listeners above
@@ -223,7 +268,7 @@
       while (true) {
         try {
           const state = await invoke("get_startup_state");
-          if (state.failure) return showError(state.failure);
+          if (state.failure) return showFailure(state.failure);
           if (state.ready) return pollAndNavigate();
           if (state.phase_label) setPhase(state.phase_label, state.phase_detail);
         } catch (err) {
