@@ -22,6 +22,7 @@ defmodule OrchestratorWeb.Router do
     live "/projects", ProjectsLive
     live "/review", ReviewLive
     live "/logs", LogsLive
+    live "/report", ReportLive
   end
 
   # Other scopes may use custom stacks.

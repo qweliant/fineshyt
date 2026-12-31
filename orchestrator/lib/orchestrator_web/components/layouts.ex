@@ -73,7 +73,7 @@ defmodule OrchestratorWeb.Layouts do
   end
 
   @doc "The header on every light page: wordmark, navigation and flash messages."
-  attr :active, :atom, required: true, values: [:import, :gallery, :projects]
+  attr :active, :atom, required: true, values: [:import, :gallery, :projects, :report]
   attr :flash, :map, required: true
 
   def site_header(assigns) do
@@ -89,6 +89,16 @@ defmodule OrchestratorWeb.Layouts do
           <.nav_link to={~p"/gallery"} active={@active == :gallery}>Gallery</.nav_link>
           <.nav_link to={~p"/review"}>Review</.nav_link>
           <.nav_link to={~p"/projects"} active={@active == :projects}>Projects</.nav_link>
+          <.link
+            navigate={~p"/report"}
+            aria-current={@active == :report && "page"}
+            class={[
+              "ml-2 px-2 py-2 text-xs transition-colors hover:text-ink",
+              if(@active == :report, do: "text-ink", else: "text-ink-soft")
+            ]}
+          >
+            Report a problem
+          </.link>
         </nav>
       </div>
     </header>
