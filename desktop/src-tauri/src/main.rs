@@ -116,11 +116,11 @@ const LLAMA_SERVER_BUNDLED: &str = "bin/llama/llama-server.exe";
 const LLAMA_SERVER_BUNDLED: &str = "bin/llama/llama-server";
 
 const REOPEN_HELP: &str = "Close Fineshyt and open it again. If this keeps happening, \
-    copy the error report and send it to the developer.";
+    copy the error report and email it to dmtorcode@tutanota.com.";
 const REINSTALL_HELP: &str = "Reinstall Fineshyt. If this keeps happening, copy the error \
-    report and send it to the developer.";
+    report and email it to dmtorcode@tutanota.com.";
 const DATA_HELP: &str = "Check that your disk isn't full, then open Fineshyt again. If this \
-    keeps happening, copy the error report and send it to the developer.";
+    keeps happening, copy the error report and email it to dmtorcode@tutanota.com.";
 
 /// Tauri-managed state: child processes we own and need to clean up on
 /// quit. None until we successfully spawn each one.
