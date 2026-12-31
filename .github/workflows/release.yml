@@ -282,15 +282,18 @@ jobs:
         shell: bash
         run: make desktop-stage-phoenix
 
-      # Windows llama-server download. ggml-org's Windows CPU-only asset has
-      # the binary + DLLs in a flat layout — `llama-server.exe`, `ggml.dll`,
+      # Windows llama-server download. The Vulkan asset runs on NVIDIA, AMD and
+      # Intel GPUs, and carries every CPU variant too: `ggml-vulkan.dll` is
+      # skipped on a PC without a Vulkan driver, and the desktop shell decides
+      # between GPU and CPU at launch. The zip has the
+      # binary + DLLs in a flat layout — `llama-server.exe`, `ggml.dll`,
       # `llama.dll`, etc. We mirror the Mac shape: everything in
       # `desktop/runtime/bin/llama/`.
       - name: Stage llama-server runtime (Windows)
         shell: pwsh
         run: |
           $version = $env:LLAMA_VERSION
-          $asset = "llama-$version-bin-win-cpu-x64.zip"
+          $asset = "llama-$version-bin-win-vulkan-x64.zip"
           $url = "https://github.com/ggml-org/llama.cpp/releases/download/$version/$asset"
           $dest = "desktop\runtime\bin\llama"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null

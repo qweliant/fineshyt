@@ -126,6 +126,8 @@ const DATA_HELP: &str = "Check that your disk isn't full, then open Fineshyt aga
 /// quit. None until we successfully spawn each one.
 struct OrchestratorChild(Mutex<Option<Child>>);
 struct LlamaServerChild(Mutex<Option<Child>>);
+/// What llama-server was last started on.
+struct LlamaDevice(Mutex<Device>);
 struct AiWorkerChild(Mutex<Option<Child>>);
 
 /// Held for the life of the process; the OS drops the lock even on a crash.
@@ -179,6 +181,7 @@ fn main() {
     tauri::Builder::default()
         .manage(OrchestratorChild(Mutex::new(None)))
         .manage(LlamaServerChild(Mutex::new(None)))
+        .manage(LlamaDevice(Mutex::new(Device::Default)))
         .manage(AiWorkerChild(Mutex::new(None)))
         .manage(InstanceLock(Mutex::new(None)))
         .manage(StartupStateLock(Mutex::new(StartupState::default())))
@@ -268,14 +271,9 @@ fn run_startup_pipeline(app: &AppHandle) {
         },
     );
     eprintln!("[fineshyt-desktop] startup: spawning llama-server (vision LLM)");
-    match spawn_llama_server(app, &repo, ports.llama) {
-        Ok(child) => {
-            *app.state::<LlamaServerChild>().0.lock().unwrap() = Some(child);
-        }
-        Err(e) => {
-            emit_failure(app, "The vision model couldn't start", REOPEN_HELP, &e);
-            return;
-        }
+    if let Err(e) = start_llama_server(app, &repo, ports.llama, pick_device(app)) {
+        emit_failure(app, "The vision model couldn't start", REOPEN_HELP, &e);
+        return;
     }
 
     // ai_worker and llama-server initialise in parallel — both children are
@@ -289,7 +287,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     let ai_worker = app.state::<AiWorkerChild>();
     let llama = app.state::<LlamaServerChild>();
     let result = wait_until_listening(&ai_worker.0, "ai_worker", ports.ai_worker, |elapsed| {
-        check_alive(&llama.0, "llama-server")?;
+        check_llama_or_use_cpu(app, &repo, ports.llama)?;
         if first_run_ai {
             emit_phase(
                 app,
@@ -320,7 +318,7 @@ fn run_startup_pipeline(app: &AppHandle) {
     );
     let mut last_size = 0;
     let mut last_growth = Instant::now();
-    let result = wait_until_listening(&llama.0, "llama-server", ports.llama, |_| {
+    let mut on_tick = |_| {
         let size = llama_cache_dir(app).map(|d| dir_size(&d)).unwrap_or(0);
         if size != last_size {
             last_size = size;
@@ -335,7 +333,13 @@ fn run_startup_pipeline(app: &AppHandle) {
         }
         within(last_growth.elapsed(), LLAMA_STALL_TIMEOUT)
             .map_err(|_| "The model download has stalled. Check the connection and re-launch.".into())
-    });
+    };
+    let mut result = wait_until_listening(&llama.0, "llama-server", ports.llama, &mut on_tick);
+    if result.is_err() && check_alive(&llama.0, "llama-server").is_err() {
+        result = check_llama_or_use_cpu(app, &repo, ports.llama).and_then(|()| {
+            wait_until_listening(&llama.0, "llama-server", ports.llama, &mut on_tick)
+        });
+    }
     if let Err(e) = result {
         emit_failure(app, "The vision model couldn't start", REOPEN_HELP, &e);
         return;
@@ -364,7 +368,12 @@ fn run_startup_pipeline(app: &AppHandle) {
     };
 
     let env = match release_env(app, &repo, &secret, ports) {
-        Ok(e) => e,
+        Ok(mut env) => {
+            if let Some(label) = app.state::<LlamaDevice>().0.lock().unwrap().label() {
+                env.push(("VISION_DEVICE", label));
+            }
+            env
+        }
         Err(e) => {
             emit_failure(app, "Fineshyt couldn't open its data folder", DATA_HELP, &e);
             return;
@@ -688,7 +697,7 @@ fn spawn_ai_worker(app: &AppHandle, repo: &Path, ports: Ports) -> Result<Child, 
 ///     baked at build time, which resolved to the CI runner's path
 ///     (`/Users/runner/work/fineshyt/...`) at runtime and crashed on every
 ///     non-developer install with `Permission denied`.
-fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16) -> Result<Child, String> {
+fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16, device: &Device) -> Result<Child, String> {
     let cache_dir = llama_cache_dir(app)?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("couldn't create {}: {e}", cache_dir.display()))?;
@@ -709,7 +718,7 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16) -> Result<Child, 
 
     let mut cmd = quiet_command(&llama_bin);
     cmd.current_dir(spawn_cwd(repo, &llama_bin));
-    configure_llama(&mut cmd, port);
+    configure_llama(&mut cmd, port, device);
     cmd.env("LLAMA_CACHE", &cache_dir);
     attach_logs(app, &mut cmd, "llama-server");
 
@@ -720,12 +729,156 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16) -> Result<Child, 
 /// Arguments for `llama-server`. They must be valid for the pinned build we
 /// bundle (`LLAMA_VERSION`), not just for a newer Homebrew one: an unknown
 /// flag makes it exit with code 1 before it does anything.
-fn configure_llama(cmd: &mut Command, port: u16) {
+fn configure_llama(cmd: &mut Command, port: u16, device: &Device) {
     cmd.args(["-hf", LLAMA_MODEL_HF, "--host", LLAMA_HOST, "-c", "8192", "--port"]);
     cmd.arg(port.to_string());
     // Jinja off. The pinned build has no `--no-jinja` (it's off by default
     // there) while newer ones default to on; both accept the env var.
     cmd.env("LLAMA_ARG_JINJA", "0");
+    match device {
+        Device::Default => {}
+        // Both parts of the model: the language half obeys `--device`, the
+        // image half has its own flag and would still take a GPU.
+        Device::Cpu => {
+            cmd.args(["--device", "none", "--no-mmproj-offload"]);
+        }
+        Device::Gpu(gpu) => {
+            cmd.args(["--device", &gpu.id, "-ngl", &gpu.layers.to_string()]);
+            cmd.env("MTMD_BACKEND_DEVICE", &gpu.id);
+        }
+    }
+}
+
+/// Where llama-server runs the model.
+#[derive(Clone, Debug, PartialEq)]
+enum Device {
+    /// llama-server's own choice: Metal on a Mac.
+    Default,
+    Cpu,
+    Gpu(Gpu),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Gpu {
+    /// llama-server's name for it, like `Vulkan0`.
+    id: String,
+    name: String,
+    /// How many of the model's layers fit; the CPU runs the rest.
+    layers: u32,
+}
+
+impl Device {
+    /// For the import screen.
+    fn label(&self) -> Option<String> {
+        match self {
+            Device::Default => None,
+            Device::Cpu => Some("CPU".into()),
+            Device::Gpu(gpu) => Some(gpu.name.clone()),
+        }
+    }
+}
+
+/// Only Windows needs choosing: PCs range from no usable GPU to a large one,
+/// while the Mac build always has Metal and memory shared with the CPU.
+fn pick_device(app: &AppHandle) -> Device {
+    if !cfg!(target_os = "windows") {
+        return Device::Default;
+    }
+    let device = find_llama_server(app)
+        .and_then(|bin| list_devices(&bin))
+        .and_then(|list| best_gpu(&list))
+        .map_or(Device::Cpu, Device::Gpu);
+    eprintln!("[fineshyt-desktop] startup: vision model device: {device:?}");
+    device
+}
+
+/// Output of `llama-server --list-devices`. A bad graphics driver can hang or
+/// crash it, so it gets a few seconds and any failure means no GPU.
+fn list_devices(llama_bin: &Path) -> Option<String> {
+    let mut child = quiet_command(llama_bin)
+        .arg("--list-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if start.elapsed() > Duration::from_secs(15) {
+            kill_tree(child);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The GPU with the most free memory, if it can hold enough of the model to
+/// beat the CPU. Lines look like
+/// `  Vulkan0: NVIDIA GeForce RTX 4060 (8188 MiB, 7401 MiB free)`.
+fn best_gpu(list: &str) -> Option<Gpu> {
+    // Estimates for LLAMA_MODEL_HF at `-c 8192`; revisit when it changes.
+    // Always on the GPU: the image half (1430 MiB) and working memory.
+    const FIXED_MIB: u32 = 2300;
+    // 4.4 GiB of weights over 28 layers and the output, plus their context.
+    const LAYER_MIB: u32 = 170;
+    const ALL_LAYERS: u32 = 29;
+    const MIN_LAYERS: u32 = 8;
+
+    list.lines()
+        .filter_map(|line| {
+            let (id, rest) = line.trim().split_once(": ")?;
+            let (name, memory) = rest.rsplit_once(" (")?;
+            let free: u32 =
+                memory.split_once(", ")?.1.strip_suffix(" MiB free)")?.parse().ok()?;
+            // Integrated GPUs ("Intel(R) Iris(R) Xe Graphics", "AMD Radeon(TM)
+            // Graphics") report ordinary RAM as theirs and are no faster than
+            // the CPU at this. Intel's Arc cards match too, which costs them
+            // speed but nothing else.
+            if !id.starts_with("Vulkan") || name.ends_with("Graphics") {
+                return None;
+            }
+            Some((free, id, name))
+        })
+        .max_by_key(|(free, ..)| *free)
+        .and_then(|(free, id, name)| {
+            let layers = (free.saturating_sub(FIXED_MIB) / LAYER_MIB).min(ALL_LAYERS);
+            (layers >= MIN_LAYERS).then(|| Gpu { id: id.into(), name: name.into(), layers })
+        })
+}
+
+fn start_llama_server(
+    app: &AppHandle,
+    repo: &Path,
+    port: u16,
+    device: Device,
+) -> Result<(), String> {
+    let child = spawn_llama_server(app, repo, port, &device)?;
+    *app.state::<LlamaServerChild>().0.lock().unwrap() = Some(child);
+    *app.state::<LlamaDevice>().0.lock().unwrap() = device;
+    Ok(())
+}
+
+/// Err if llama-server is gone for good. If it died on the GPU (too little
+/// memory, a driver problem), it gets a second chance on the CPU: slow
+/// descriptions beat an app that won't open.
+fn check_llama_or_use_cpu(app: &AppHandle, repo: &Path, port: u16) -> Result<(), String> {
+    let slot = app.state::<LlamaServerChild>();
+    let Err(e) = check_alive(&slot.0, "llama-server") else {
+        return Ok(());
+    };
+    let on_gpu = matches!(*app.state::<LlamaDevice>().0.lock().unwrap(), Device::Gpu(_));
+    // An empty slot means the user closed the app.
+    if !on_gpu || slot.0.lock().unwrap().is_none() {
+        return Err(e);
+    }
+    eprintln!("[fineshyt-desktop] startup: {e} Trying again on the CPU.");
+    // Starting over replaces the log, which says what went wrong on the GPU.
+    if let Some(log) = log_path(app, "llama-server") {
+        let _ = std::fs::copy(&log, log.with_file_name("llama-server-gpu.log"));
+    }
+    start_llama_server(app, repo, port, Device::Cpu)
 }
 
 /// Find the `llama-server` binary, working around a macOS quirk:
@@ -1279,10 +1432,48 @@ mod tests {
             return;
         }
         let mut cmd = Command::new(&bin);
-        configure_llama(&mut cmd, 1);
+        configure_llama(&mut cmd, 1, &Device::Default);
         let out = cmd.arg("--version").output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "llama-server rejected our arguments: {stderr}");
+
+        let mut cmd = Command::new(&bin);
+        configure_llama(&mut cmd, 1, &Device::Cpu);
+        let out = cmd.arg("--version").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "llama-server rejected CPU mode: {stderr}");
+
+        let list = list_devices(&bin).expect("--list-devices failed");
+        assert!(list.starts_with("Available devices:"), "{list}");
+        // A build without this could never use a GPU.
+        #[cfg(windows)]
+        assert!(bin.with_file_name("ggml-vulkan.dll").is_file());
+    }
+
+    #[test]
+    fn picks_a_gpu_only_when_the_model_fits_well_enough() {
+        let list = |lines: &[&str]| format!("Available devices:\n{}\n", lines.join("\n"));
+        let layers = |line: &str| best_gpu(&list(&[line])).map(|g| g.layers);
+
+        let nvidia = "  Vulkan0: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB, 7401 MiB free)";
+        let gpu = best_gpu(&list(&[nvidia])).unwrap();
+        assert_eq!(gpu.id, "Vulkan0");
+        assert_eq!(gpu.name, "NVIDIA GeForce RTX 4060 Laptop GPU");
+        assert_eq!(gpu.layers, 29);
+
+        assert_eq!(layers("  Vulkan0: NVIDIA GeForce RTX 3050 (6144 MiB, 5400 MiB free)"), Some(18));
+        assert_eq!(layers("  Vulkan0: NVIDIA GeForce GTX 1650 (4096 MiB, 3500 MiB free)"), None);
+        assert_eq!(layers("  Vulkan0: Intel(R) Iris(R) Xe Graphics (16000 MiB, 15000 MiB free)"), None);
+        assert_eq!(layers("  Metal: Apple M3 (12124 MiB, 12123 MiB free)"), None);
+        assert_eq!(layers("garbage: ("), None);
+        assert_eq!(best_gpu(&list(&[])), None);
+
+        // A laptop with both: the integrated one has "more", but isn't used.
+        let both = list(&[
+            "  Vulkan0: AMD Radeon(TM) Graphics (16000 MiB, 15000 MiB free)",
+            "  Vulkan1: AMD Radeon RX 7600M XT (8176 MiB, 7900 MiB free)",
+        ]);
+        assert_eq!(best_gpu(&both).unwrap().id, "Vulkan1");
     }
 
     #[test]

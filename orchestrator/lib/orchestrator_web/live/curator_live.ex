@@ -226,6 +226,9 @@ defmodule OrchestratorWeb.CuratorLive do
     if minutes < 60, do: "#{minutes} min", else: "#{div(minutes, 60)}h #{rem(minutes, 60)}m"
   end
 
+  # Set by the desktop app where it chooses between the GPU and the CPU.
+  defp vision_device, do: System.get_env("VISION_DEVICE")
+
   attr :label, :string, required: true
   attr :step, :atom, required: true
   attr :total, :integer, required: true
@@ -443,8 +446,11 @@ defmodule OrchestratorWeb.CuratorLive do
                   color="bg-[#ff9fb6]"
                 />
                 <% average = @progress.average_ms.describe %>
-                <p :if={average} class="font-sans text-xs text-ink-soft">
-                  About {duration(average * undescribed)} of describing left.
+                <p :if={average || vision_device()} class="font-sans text-xs text-ink-soft">
+                  <span :if={average}>
+                    About {duration(average * undescribed)} of describing left.
+                  </span>
+                  <span :if={vision_device()}>Describing on: {vision_device()}.</span>
                 </p>
               </div>
 

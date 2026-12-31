@@ -21,7 +21,10 @@ defmodule OrchestratorWeb.CuratorLiveTest do
     assert render(view) =~ "0 photos ready to rate"
 
     # A reload picks the import back up.
+    System.put_env("VISION_DEVICE", "NVIDIA GeForce RTX 4060")
+    on_exit(fn -> System.delete_env("VISION_DEVICE") end)
     {:ok, _, html} = live(conn, "/")
+    assert html =~ "Describing on: NVIDIA GeForce RTX 4060."
     assert html =~ "Getting photos ready"
 
     Orchestrator.Repo.delete!(job)
