@@ -22,7 +22,7 @@ defmodule OrchestratorWeb.CuratorLiveTest do
 
     # A reload picks the import back up.
     file = Path.join(System.tmp_dir!(), "vision-device-#{System.unique_integer([:positive])}")
-    File.write!(file, "NVIDIA GeForce RTX 4060")
+    File.write!(file, "NVIDIA GeForce RTX 4060\nAvailable devices:\r\n")
     System.put_env("VISION_DEVICE_FILE", file)
 
     on_exit(fn ->

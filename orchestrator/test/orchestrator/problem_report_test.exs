@@ -136,7 +136,18 @@ defmodule Orchestrator.ProblemReportTest do
     File.write!(Path.join(dir, "orchestrator.log"), old <> progress <> long <> "the end\xFF\n")
     File.write!(Path.join(dir, "llama-server.log"), "")
 
+    file = Path.join(dir, "vision-device")
+
+    File.write!(
+      file,
+      "CPU\nAvailable devices:\r\n  Vulkan0: RTX 3050 (3962 MiB, 3301 MiB free)\r\n"
+    )
+
+    System.put_env("VISION_DEVICE_FILE", file)
+    on_exit(fn -> System.delete_env("VISION_DEVICE_FILE") end)
+
     report = ProblemReport.build(dir)
+    assert report =~ "run on: CPU\nGraphics cards: Vulkan0: RTX 3050 (3962 MiB, 3301 MiB free)\n"
     refute report =~ "Anna"
     assert report =~ "Version: #{Application.spec(:orchestrator, :vsn)}"
     assert report =~ "ConversionWorker .CR3 (try 3 of 3): API 500: cannot identify"

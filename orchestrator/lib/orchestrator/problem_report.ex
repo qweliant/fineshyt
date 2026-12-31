@@ -102,17 +102,29 @@ defmodule Orchestrator.ProblemReport do
   A file, because the shell moves the model to the CPU if the GPU lets it down.
   """
   def vision_device do
+    with [name | _] when name != "" <- device_file(), do: name, else: (_ -> nil)
+  end
+
+  # The name, then what the shell found when it looked for graphics cards.
+  defp device_file do
     with path when is_binary(path) <- System.get_env("VISION_DEVICE_FILE"),
-         {:ok, name} when name != "" <- File.read(path) do
-      name
+         {:ok, text} <- File.read(path) do
+      text |> String.split(["\r\n", "\n"], trim: false) |> Enum.map(&String.trim/1)
     else
-      _ -> nil
+      _ -> []
+    end
+  end
+
+  defp graphics_cards do
+    case device_file() |> Enum.drop(1) |> Enum.reject(&(&1 in ["", "Available devices:"])) do
+      [] -> "none found"
+      found -> Enum.join(found, "; ")
     end
   end
 
   defp device do
     case {vision_device(), :os.type()} do
-      {name, _} when is_binary(name) -> name
+      {name, _} when is_binary(name) -> "#{name}\nGraphics cards: #{graphics_cards()}"
       {nil, {:unix, :darwin}} -> "Mac graphics (Metal)"
       _ -> "unknown"
     end

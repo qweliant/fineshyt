@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 from PIL import Image
 
+from fineshyt_ai.domain import preference
 from fineshyt_ai.models import llm
 from fineshyt_ai.transports.http.app import app
 
@@ -58,3 +59,10 @@ def test_a_loading_model_is_unavailable_but_a_crashing_one_failed(loading, statu
         if loading:
             server.shutdown()
         server.server_close()
+
+
+def test_scoring_before_there_is_a_taste_model_is_quiet(monkeypatch, caplog):
+    monkeypatch.setattr(preference.pref_model, "load", lambda: None)
+    res = TestClient(app).post("/api/v1/preference/score", json={"embeddings": [[0.0] * 768]})
+    assert res.status_code == 400
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]

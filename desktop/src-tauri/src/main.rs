@@ -133,6 +133,8 @@ struct OrchestratorChild(Mutex<Option<Child>>);
 struct LlamaServerChild(Mutex<Option<Child>>);
 /// What llama-server was last started on.
 struct LlamaDevice(Mutex<Device>);
+/// What llama-server said about this computer's GPUs.
+struct GpuList(Mutex<String>);
 struct AiWorkerChild(Mutex<Option<Child>>);
 
 /// Set when the app is closing, so nothing gets started after `shutdown`.
@@ -193,6 +195,7 @@ fn main() {
         .manage(OrchestratorChild(Mutex::new(None)))
         .manage(LlamaServerChild(Mutex::new(None)))
         .manage(LlamaDevice(Mutex::new(Device::Default)))
+        .manage(GpuList(Mutex::new(String::new())))
         .manage(AiWorkerChild(Mutex::new(None)))
         .manage(Closing(AtomicBool::new(false)))
         .manage(InstanceLock(Mutex::new(None)))
@@ -647,6 +650,31 @@ fn quiet_command(program: &Path) -> Command {
     cmd
 }
 
+/// `quiet_command` for the AI services, which can keep every core busy for
+/// hours: whatever else the person is doing goes first. Their own child
+/// processes inherit this.
+fn background_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = quiet_command(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        // Replaces the flags set by `quiet_command`.
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    cmd
+}
+
+/// How many threads an AI service may use for a share of the computer, given
+/// as a divisor: 2 is half. Most PCs count each core twice, so half is
+/// already every real core.
+fn threads(divisor: usize) -> usize {
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (all / divisor).max(1)
+}
+
 /// Service logs. Dev inherits the terminal; an installed app has none, so
 /// each service gets a file, overwritten per launch.
 fn log_path(app: &AppHandle, name: &str) -> Option<PathBuf> {
@@ -789,7 +817,10 @@ fn spawn_ai_worker(app: &AppHandle, repo: &Path, ports: Ports) -> Result<Child, 
 
     let (uploads_dir, _db_path) = data_paths(app, repo)?;
 
-    let mut cmd = quiet_command(&launcher);
+    let mut cmd = background_command(&launcher);
+    // For PyTorch, which otherwise takes every core for each of the two photos
+    // it works on, on top of what the vision model uses.
+    cmd.env("OMP_NUM_THREADS", threads(8).to_string());
     cmd.env("AI_WORKER_HOST", AI_WORKER_HOST);
     cmd.env("AI_WORKER_PORT", ports.ai_worker.to_string());
     cmd.env("STATIC_UPLOADS_DIR", &uploads_dir);
@@ -847,7 +878,7 @@ fn spawn_llama_server(app: &AppHandle, repo: &Path, port: u16, device: &Device) 
         msg.to_string()
     })?;
 
-    let mut cmd = quiet_command(&llama_bin);
+    let mut cmd = background_command(&llama_bin);
     cmd.current_dir(spawn_cwd(repo, &llama_bin));
     configure_llama(&mut cmd, port, device);
     cmd.env("LLAMA_CACHE", &cache_dir);
@@ -872,6 +903,8 @@ fn configure_llama(cmd: &mut Command, port: u16, device: &Device) {
         // image half has its own flag and would still take a GPU.
         Device::Cpu => {
             cmd.args(["--device", "none", "--no-mmproj-offload"]);
+            // Two short of every real core, to leave the computer usable.
+            cmd.args(["-t", &threads(2).saturating_sub(2).max(2).to_string()]);
         }
         Device::Gpu(gpu) => {
             cmd.args(["--device", &gpu.id, "-ngl", &gpu.layers.to_string()]);
@@ -915,34 +948,41 @@ fn pick_device(app: &AppHandle) -> Device {
     if !cfg!(target_os = "windows") {
         return Device::Default;
     }
-    let device = find_llama_server(app)
-        .and_then(|bin| list_devices(&bin))
-        .and_then(|list| best_gpu(&list))
-        .map_or(Device::Cpu, Device::Gpu);
-    eprintln!("[fineshyt-desktop] startup: vision model device: {device:?}");
+    let list = find_llama_server(app)
+        .ok_or_else(|| "llama-server not found".to_string())
+        .and_then(|bin| list_devices(&bin));
+    let device = match &list {
+        Ok(list) => best_gpu(list).map_or(Device::Cpu, Device::Gpu),
+        Err(_) => Device::Cpu,
+    };
+    eprintln!("[fineshyt-desktop] startup: vision model device: {device:?}, from {list:?}");
+    *app.state::<GpuList>().0.lock().unwrap() = list.unwrap_or_else(|e| format!("Check failed: {e}"));
     device
 }
 
 /// Output of `llama-server --list-devices`. A bad graphics driver can hang or
-/// crash it, so it gets a few seconds and any failure means no GPU.
-fn list_devices(llama_bin: &Path) -> Option<String> {
+/// crash it, so it gets half a minute and any failure means no GPU.
+fn list_devices(llama_bin: &Path) -> Result<String, String> {
     let mut child = quiet_command(llama_bin)
         .arg("--list-devices")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     let start = Instant::now();
-    while child.try_wait().ok()?.is_none() {
-        if start.elapsed() > Duration::from_secs(15) {
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > Duration::from_secs(30) {
             kill_tree(child);
-            return None;
+            return Err("no answer after 30 seconds".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let out = child.wait_with_output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(out.status.to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The GPU with the most free memory, if it can hold enough of the model to
@@ -987,9 +1027,11 @@ fn start_llama_server(
 ) -> Result<(), String> {
     let child = spawn_llama_server(app, repo, port, &device)?;
     keep_child(app, &app.state::<LlamaServerChild>().0, child);
-    // For the import screen, which outlives a switch to the CPU.
+    // For the running app: the first line is for the import screen, and can
+    // change to the CPU. The rest says why, for "Report a problem".
     if let Ok(path) = vision_device_file(app) {
-        let _ = std::fs::write(path, device.label().unwrap_or_default());
+        let found = app.state::<GpuList>().0.lock().unwrap().clone();
+        let _ = std::fs::write(path, format!("{}\n{found}", device.label().unwrap_or_default()));
     }
     *app.state::<LlamaDevice>().0.lock().unwrap() = device;
     Ok(())
