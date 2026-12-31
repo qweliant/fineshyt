@@ -28,6 +28,7 @@ defmodule Orchestrator.ImportStatus do
     * `:left` — unfinished jobs per step
     * `:running` — `%{step, file, seconds, attempt, max_attempts}` per running job
     * `:average_ms` — mean duration per step over recent jobs, `nil` if none
+    * `:waiting` — whether jobs are waiting for a service that isn't running
     * `:last_error` — why the most recent job waiting for a retry failed
   """
   def snapshot(now \\ DateTime.utc_now()) do
@@ -35,6 +36,7 @@ defmodule Orchestrator.ImportStatus do
       left: left(),
       running: running(now),
       average_ms: Map.new(@steps, fn {worker, step} -> {step, average_ms(worker)} end),
+      waiting: waiting?(),
       last_error: last_error()
     }
   end
@@ -104,6 +106,13 @@ defmodule Orchestrator.ImportStatus do
       |> Enum.map(fn {started, finished} -> DateTime.diff(finished, started, :millisecond) end)
 
     if durations != [], do: round(Enum.sum(durations) / length(durations))
+  end
+
+  # A job only goes back to `scheduled` after a try when it was snoozed.
+  defp waiting? do
+    Repo.exists?(
+      from j in Job, where: j.worker in ^@workers and j.state == "scheduled" and j.attempt > 0
+    )
   end
 
   defp last_error do

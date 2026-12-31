@@ -12,6 +12,7 @@ becomes on the wire.
 import traceback
 from typing import Any
 
+import httpx
 from openai import APIError
 
 from fineshyt_ai.config import logger
@@ -26,11 +27,28 @@ def status_for(exc: Exception) -> int:
     payload-too-large, 429 rate-limited, 499 client-closed, 500 server,
     503 unavailable).
     """
+    if model_is_down(exc):
+        return 503
     if isinstance(exc, APIError):
         status = getattr(exc, "status_code", None)
         if isinstance(status, int) and 400 <= status < 600:
             return status
     return 500
+
+
+def model_is_down(exc: BaseException) -> bool:
+    """Whether the model was stopped or still loading before we asked it.
+
+    Only the first attempt counts. If the model answered the phone and then
+    died, the photo may be what killed it, so that's an ordinary failure.
+    """
+    attempts = getattr(exc, "failed_attempts", None)
+    cause: BaseException | None = attempts[0].exception if attempts else exc
+    while cause is not None:
+        if isinstance(cause, httpx.ConnectError) or getattr(cause, "status_code", None) == 503:
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return False
 
 
 def error_detail(op: str, exc: Exception, **context: Any) -> dict[str, Any]:

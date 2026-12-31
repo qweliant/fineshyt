@@ -27,7 +27,9 @@ _CURATION_PROMPT = (
 
 
 client = instructor.from_openai(
-    AsyncOpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY),
+    # Instructor does the retrying, and unlike the client it keeps every
+    # attempt's error, which `errors.model_is_down` needs.
+    AsyncOpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, max_retries=0),
     mode=instructor.Mode.JSON,
 )
 

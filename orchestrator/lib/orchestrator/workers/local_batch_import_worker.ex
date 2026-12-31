@@ -102,10 +102,16 @@ defmodule Orchestrator.Workers.LocalBatchImportWorker do
           else
             path = Path.join(dir, entry)
 
-            cond do
-              File.dir?(path) -> walk(path)
-              File.regular?(path) and supported?(path) -> [path]
-              true -> []
+            # An empty file is what an interrupted copy leaves behind.
+            case File.stat(path) do
+              {:ok, %{type: :directory}} ->
+                walk(path)
+
+              {:ok, %{type: :regular, size: size}} when size > 0 ->
+                if supported?(path), do: [path], else: []
+
+              _ ->
+                []
             end
           end
         end)

@@ -3,6 +3,7 @@ defmodule Orchestrator.IngestTest do
   use Oban.Testing, repo: Orchestrator.Repo, engine: Oban.Engines.Lite
 
   import ExUnit.CaptureLog
+  require Ecto.Query
 
   alias Orchestrator.{FakeAiWorker, ImportStatus, Ingest, Photos}
   alias Orchestrator.Photos.Photo
@@ -151,6 +152,36 @@ defmodule Orchestrator.IngestTest do
     assert {:error, :not_found} = Ingest.retry(photo.id)
   end
 
+  test "photos wait for a stopped service instead of failing", ctx do
+    photo = add(ctx.jpeg, ctx.source)
+    other = Path.join(ctx.tmp_dir, "b.TIF")
+    File.write!(other, "tiff")
+
+    capture_log(fn ->
+      FakeAiWorker.start(%{"/api/v1/curate" => {503, %{"detail" => "loading"}}})
+      assert {:snooze, _} = run_description(photo, attempt: 3, max_attempts: 3)
+
+      # Now nothing is listening at all. The fake server's cleanup resets this.
+      {:ok, socket} = :gen_tcp.listen(0, ip: :loopback)
+      {:ok, port} = :inet.port(socket)
+      :gen_tcp.close(socket)
+      Application.put_env(:orchestrator, :ai_worker_url, "http://127.0.0.1:#{port}")
+
+      assert {:snooze, _} = run_description(photo, attempt: 3, max_attempts: 3)
+      assert {:snooze, _} = perform_job(EmbeddingWorker, %{"photo_id" => photo.id})
+      assert {:snooze, _} = perform_job(ConversionWorker, %{"file_path" => other})
+    end)
+
+    refute_received {:curation_failed, _, _, _}
+    refute_received {:conversion_failed, _, _, _}
+    assert Photos.get_photo!(photo.id).curation_status == "pending"
+
+    refute ImportStatus.snapshot().waiting
+    job = Orchestrator.Repo.one!(Ecto.Query.where(Oban.Job, queue: "ai_jobs"))
+    Orchestrator.Repo.update!(Ecto.Changeset.change(job, state: "scheduled", attempt: 1))
+    assert ImportStatus.snapshot().waiting
+  end
+
   test "rejecting a photo skips its description, and restoring it offers a retry", ctx do
     photo = add(ctx.jpeg, ctx.source)
     Photos.reject_photo(photo.id)
@@ -186,7 +217,8 @@ defmodule Orchestrator.IngestTest do
     dir = Path.join(ctx.tmp_dir, "folder")
     File.mkdir_p!(dir)
     names = ["DSC_1234.jpg", "DSC_1234 copy.jpg", "DSC_2001.nef", "DSC_2001.jpg", "DSC_2002.jpg"]
-    for name <- names, do: File.write!(Path.join(dir, name), "")
+    for name <- names, do: File.write!(Path.join(dir, name), "photo")
+    File.write!(Path.join(dir, "cut_short.TIF"), "")
 
     assert :ok = perform_job(LocalBatchImportWorker, %{"dir_path" => dir, "sample" => 2})
     assert_received {:import_started, 2, 0}

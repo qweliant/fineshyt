@@ -86,10 +86,16 @@ defmodule Orchestrator.Workers.EmbeddingWorker do
           file: {image_binary, filename: basename, content_type: "image/jpeg"}
         ]
 
-        case Req.post(Orchestrator.AiWorker.url("/api/v1/embed"),
-               form_multipart: form_fields,
-               receive_timeout: 120_000
-             ) do
+        response =
+          Req.post(Orchestrator.AiWorker.url("/api/v1/embed"),
+            form_multipart: form_fields,
+            receive_timeout: 120_000
+          )
+
+        case response do
+          {:error, %Req.TransportError{reason: :econnrefused}} ->
+            Orchestrator.AiWorker.wait("photo #{photo_id}")
+
           {:ok, %Req.Response{status: 200, body: %{"embedding" => embedding}}} ->
             case Photos.override_curation(photo_id, %{clip_embedding: embedding}) do
               {:ok, updated} ->

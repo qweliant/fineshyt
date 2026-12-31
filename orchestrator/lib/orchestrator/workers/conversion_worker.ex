@@ -19,7 +19,8 @@ defmodule Orchestrator.Workers.ConversionWorker do
        `Orchestrator.RawPreview` can get, only that preview is uploaded.
     2. On HTTP 200, hand the JPEG to `Orchestrator.Ingest.add_photo/2`,
        which puts it in the gallery and queues its embedding and description.
-    3. On any non-200, transport error, or exception: detail is logged,
+    3. If the service isn't running, wait for it without using up a try.
+    4. On any other non-200, transport error, or exception: detail is logged,
        recorded to `Orchestrator.ErrorLog`, and `{:error, reason}` is
        returned so Oban will retry up to `max_attempts: 3`. The last failure
        is broadcast as `{:conversion_failed, ref, basename, reason}`.
@@ -31,7 +32,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
   require Logger
 
-  alias Orchestrator.{ErrorLog, Ingest, Photos, RawPreview}
+  alias Orchestrator.{AiWorker, ErrorLog, Ingest, Photos, RawPreview}
 
   @worker_name "ConversionWorker"
 
@@ -76,6 +77,12 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
     {response, captured_at} = request_conversion(file_path)
 
+    if AiWorker.down?(response),
+      do: AiWorker.wait("a photo to convert"),
+      else: finish(response, captured_at, job, file_path, ref, source, project)
+  end
+
+  defp finish(response, captured_at, job, file_path, ref, source, project) do
     case response do
       {:read_error, posix} ->
         Logger.error("Could not read source file #{Path.basename(file_path)}: #{inspect(posix)}")
@@ -165,7 +172,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
     do: {data, filename: name, content_type: "application/octet-stream"}
 
   defp post(form) do
-    Req.post(Orchestrator.AiWorker.url("/api/v1/convert"),
+    Req.post(AiWorker.url("/api/v1/convert"),
       form_multipart: form,
       # rawpy on a large RAW file can take up to 60s
       receive_timeout: 60_000
