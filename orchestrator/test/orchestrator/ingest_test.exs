@@ -186,7 +186,8 @@ defmodule Orchestrator.IngestTest do
     dir = Path.join(ctx.tmp_dir, "folder")
     File.mkdir_p!(dir)
     names = ["DSC_1234.jpg", "DSC_1234 copy.jpg", "DSC_2001.nef", "DSC_2001.jpg", "DSC_2002.jpg"]
-    for name <- names, do: File.write!(Path.join(dir, name), "")
+    for name <- names, do: File.write!(Path.join(dir, name), "photo")
+    File.write!(Path.join(dir, "cut_short.TIF"), "")
 
     assert :ok = perform_job(LocalBatchImportWorker, %{"dir_path" => dir, "sample" => 2})
     assert_received {:import_started, 2, 0}
