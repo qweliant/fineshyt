@@ -14,7 +14,7 @@ defmodule Orchestrator.OriginalsFinder do
   import Ecto.Query, only: [from: 2]
 
   alias Orchestrator.{AiWorker, Photos, RawPreview, Repo}
-  alias Orchestrator.Photos.Photo
+  alias Orchestrator.Photos.{Original, Photo}
 
   @topic "originals_finder"
   # Most like the original first. A JPEG is often a copy of one of the others.
@@ -127,7 +127,10 @@ defmodule Orchestrator.OriginalsFinder do
   end
 
   defp save(photo, {:found, path}) do
-    Repo.update_all(from(p in Photo, where: p.id == ^photo.id), set: [source_path: path])
+    Repo.update_all(from(p in Photo, where: p.id == ^photo.id),
+      set: [source_path: path, original: Original.read(path)]
+    )
+
     :found
   end
 
@@ -158,7 +161,10 @@ defmodule Orchestrator.OriginalsFinder do
 
   defp choose(paths, %{captured_at: captured_at}, renamed?) do
     dates = Enum.map(paths, &{&1, date(&1)})
-    agree = for {path, {:ok, %NaiveDateTime{} = date}} <- dates, same_time?(date, captured_at), do: path
+
+    agree =
+      for {path, {:ok, %NaiveDateTime{} = date}} <- dates, same_time?(date, captured_at), do: path
+
     undated = for {path, {:ok, nil}} <- dates, do: path
 
     cond do

@@ -140,15 +140,15 @@ defmodule OrchestratorWeb.ReviewLive do
     do: {:noreply, set_project(socket, "", "Taken out of its project")}
 
   @impl Phoenix.LiveView
-  # It may have a new project.
-  def handle_info(:collected, %{assigns: %{photo: photo}} = socket) do
+  def handle_info({:collected, message, _new}, %{assigns: %{photo: photo}} = socket) do
     {:noreply,
-     assign(socket, photo: Photos.get_photo!(photo.id), projects: Photos.list_projects())}
-  end
-
-  def handle_info({:collected_in, collection}, socket) do
-    {:noreply,
-     assign(socket, collecting: nil, notice: "Added to your new collection #{collection.name}")}
+     assign(socket,
+       collecting: nil,
+       notice: message,
+       # It may have a new project.
+       photo: Photos.get_photo!(photo.id),
+       projects: Photos.list_projects()
+     )}
   end
 
   def handle_info(:close_collect, socket), do: {:noreply, assign(socket, :collecting, nil)}

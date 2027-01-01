@@ -32,7 +32,7 @@ That's the whole stack native, so **Docker is no longer a prerequisite for anyth
 
 You point it at a directory on your hard drive. I've got about a TB of TIFFs on an external drive that had never been properly sorted. It randomly samples N files, converts whatever it finds down to workable JPEGs, and runs each one through the pipeline.
 
-Results go into a gallery. You can filter by match, no match, or everything. The whole thing updates in real-time while the jobs run. 
+Results go into a gallery. You can narrow it by project, collection, kind, stars and match. The whole thing updates in real-time while the jobs run. 
 
 The vision LLM's only job is objective metadata: subject, content type, mood, lighting critique, tags. It is deliberately *not* asked to judge style because that job belongs to you and the preference model. As you rate photos (1-5 stars), a CLIP embedding is computed for every photo and a Ridge regression model trained on your ratings produces a `preference_score` in [0, 100] that drifts toward what you actually like. The gallery's MATCH badge fires when `preference_score >= Photos.match_threshold()` (currently 70, sitting just under the median of 5★ photos). You can also pick any photo by hand (the ♥ under it, stored as `manual_match`); picks always count as a match regardless of the numeric score.
 

@@ -11,6 +11,7 @@ from fineshyt_ai.config import STATIC_UPLOADS_DIR
 from fineshyt_ai.imaging.convert import resize_to_long_edge, unique_output_path
 from fineshyt_ai.imaging.exif import extract_captured_at
 from fineshyt_ai.imaging.io import open_as_pil
+from fineshyt_ai.imaging.original import describe
 from fineshyt_ai.imaging.quality import compute_quality_scores
 from fineshyt_ai.schemas.convert import ConvertResponse, ExifResponse, QualityScoresResponse
 
@@ -50,13 +51,16 @@ def convert(data: bytes, filename: str, rotate: int | None = None) -> ConvertRes
         sharpness_score=scores["sharpness"],
         exposure_score=scores["exposure"],
         captured_at=captured_at,
+        original=describe(BytesIO(data), ext),
     )
 
 
 def exif(path: Path) -> ExifResponse:
-    """Read EXIF DateTimeOriginal from `path` — used by the backfill task."""
+    """What `path` says about itself: when it was taken, its size and format."""
+    ext = path.suffix.lower()
     with open(path, "rb") as fp:
-        return ExifResponse(captured_at=extract_captured_at(fp, path.suffix.lower()))
+        captured_at = extract_captured_at(fp, ext)
+    return ExifResponse(captured_at=captured_at, original=describe(path, ext))
 
 
 def quality_scores(path: Path) -> QualityScoresResponse:

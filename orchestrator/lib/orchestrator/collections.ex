@@ -89,7 +89,7 @@ defmodule Orchestrator.Collections do
   @doc "Its photos that aren't rejected, in order, as `Item`s with `:photo` loaded."
   def items(%Collection{id: id}) do
     # Not the embedding, which is large and only used for scoring.
-    fields = [:id, :url, :file_path, :source_path, :subject, :project, :user_rating]
+    fields = ~w(id url file_path source_path subject project user_rating original)a
 
     Repo.all(
       from [p, m] in visible(),

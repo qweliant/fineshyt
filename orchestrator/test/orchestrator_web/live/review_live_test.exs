@@ -190,7 +190,7 @@ defmodule OrchestratorWeb.ReviewLiveTest do
     for key <- ~w(x 5 p z ?), do: key(view, key)
     assert %{curation_status: "complete", user_rating: nil} = Photos.get_photo!(a.id)
     refute has_element?(view, "#review-help")
-    click(view, "#collect-dialog button", "Done")
+    click(view, "#collect-dialog button", "Cancel")
 
     key(view, "?")
     assert has_element?(view, "#review-help")
@@ -210,14 +210,10 @@ defmodule OrchestratorWeb.ReviewLiveTest do
 
     click(view, "button", "Add to…")
     click(view, "#collect-dialog button", "Prints")
-    assert MapSet.member?(MapSet.new(Collections.among(prints, [a.id])), a.id)
-    click(view, "#collect-dialog button", "Done")
-    refute has_element?(view, "#collect-dialog")
-
-    click(view, "button", "Add to…")
     view |> form("#collect-form", name: "Orange flowers") |> render_submit()
     refute has_element?(view, "#collect-dialog")
-    assert render(view) =~ "Added to your new collection Orange flowers"
+    assert render(view) =~ "Added to “Prints”, “Orange flowers”."
+    assert MapSet.member?(Collections.among(prints, [a.id]), a.id)
     assert showing?(view, a)
   end
 

@@ -114,7 +114,7 @@ defmodule Orchestrator.OriginalsTest do
     # Filtering the gallery by project offers it too.
     {:ok, view, _} = live(conn, "/gallery")
     refute has_element?(view, "[phx-click=open_export]")
-    render_click(view, "set_project_filter", %{"project" => "Print"})
+    view |> form("#narrow", project: "=Print") |> render_change()
     view |> element("[phx-click=open_export]") |> render_click()
 
     form = form(view, "#export-form")

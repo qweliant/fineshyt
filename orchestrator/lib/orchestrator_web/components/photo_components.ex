@@ -9,6 +9,9 @@ defmodule OrchestratorWeb.PhotoComponents do
 
   use OrchestratorWeb, :html
 
+  alias Orchestrator.Collections.Print
+  alias Orchestrator.Photos.Original
+
   attr :photo, :map, required: true
   attr :score, :integer, default: nil, doc: "how well it suits the person's taste, 0 to 100"
   attr :match, :boolean, default: false
@@ -86,14 +89,14 @@ defmodule OrchestratorWeb.PhotoComponents do
         </button>
 
         <span
-          :if={@score}
-          title="How well it suits your taste, out of 100"
+          :if={@score || @match}
+          title={if @match, do: "Suits your taste", else: "How well it suits your taste, out of 100"}
           class={[
             "pointer-events-none absolute top-2 right-2 rounded-full px-2.5 py-1 text-xs font-bold tabular-nums",
             if(@match, do: "bg-kuromi text-white", else: "bg-white/90 text-ink")
           ]}
         >
-          {if @match, do: "Match #{@score}", else: @score}
+          {if @match, do: "Match"} {@score}
         </span>
       </div>
 
@@ -369,6 +372,12 @@ defmodule OrchestratorWeb.PhotoComponents do
         </div>
       </dl>
 
+      <div :if={@photo.original}>
+        <p class="text-xs text-neutral-400">Original</p>
+        <p class="mt-1">{Original.describe(@photo.original)}</p>
+        <p class="mt-1 text-neutral-400">{prints_up_to(@photo.original)}</p>
+      </div>
+
       <div>
         <p class="text-xs text-neutral-400">Project and collections</p>
         <p class="mt-1">
@@ -429,6 +438,13 @@ defmodule OrchestratorWeb.PhotoComponents do
       </button>
     </aside>
     """
+  end
+
+  defp prints_up_to(original) do
+    case Print.largest(struct!(Print, Print.root()), original) do
+      nil -> "Too small to print well."
+      size -> "Prints well up to #{Print.size_name(size)}."
+    end
   end
 
   defp viewer_button do

@@ -4,7 +4,9 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
   import Phoenix.LiveViewTest
 
   alias Orchestrator.{Collections, Originals, Photos}
-  alias Orchestrator.Collections.Type
+  alias Orchestrator.Collections.{Print, Type}
+  alias Orchestrator.FakeAiWorker
+  alias Orchestrator.Photos.Original
 
   defp photo(name, attrs \\ %{}) do
     base = %{file_path: "/x/#{name}.jpg", url: "/uploads/#{name}.jpg", project: "Flowers"}
@@ -18,28 +20,50 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     collection
   end
 
-  test "add to collections from a photo or a selection", %{conn: conn} do
+  test "add to collections and a project, all at once on Save", %{conn: conn} do
     [rose, lily, tulip] = Enum.map(~w(rose lily tulip), &photo/1)
     {:ok, view, _} = live(conn, "/gallery?project=Flowers")
-    create = &(view |> form("#collect-form", &1) |> render_submit())
+    change = &(view |> form("#collect-form", &1) |> render_change())
+    save = &(view |> form("#collect-form", &1) |> render_submit())
     toggle = &(view |> element("#collect button[phx-value-id='#{&1.id}']") |> render_click())
+    open = &(view |> element("#photo-#{&1.id} button", "Add to…") |> render_click())
 
     # One photo, into a new collection.
-    view |> element("#photo-#{rose.id} button", "Add to…") |> render_click()
-    assert create.(%{"name" => " "}) =~ "Give it a name."
-    create.(%{"name" => "Orange flowers", "type" => "print"})
-    assert render(view) =~ "Added to your new collection “Orange flowers”."
+    open.(rose)
+    assert render(view) =~ "No changes yet"
+    assert change.(%{"name" => "Orange flowers"}) =~ "Not saved yet"
+    save.(%{"name" => "Orange flowers", "type" => "print"})
+    assert render(view) =~ "Added to “Orange flowers”."
     refute has_element?(view, "#collect")
     assert [%{type: :print} = orange] = Collections.list()
 
-    # A selection, into that one. It's in when all of them are.
+    # A name that's taken saves nothing, and keeps what was entered.
+    early = collection("Early", [])
+    open.(lily)
+    toggle.(early)
+    change.(%{"name" => "early"})
+    assert save.(%{"name" => "early"}) =~ "already have a collection"
+    assert Collections.items(early) == []
+    assert has_element?(view, "#collect button[aria-checked=true]", "Early")
+
+    # Closing it leaves everything alone.
+    view |> element("#collect button", "Cancel") |> render_click()
+    assert Collections.items(early) == []
+
+    # A selection, where one is in already. Typed text survives ticking.
     for p <- [rose, lily], do: render_click(view, "toggle_select", %{"id" => "#{p.id}"})
     view |> element("button[phx-click=collect]:not([phx-value-id])") |> render_click()
-    assert render(view) =~ "has 1 of them"
+    assert has_element?(view, "#collect button[aria-checked=mixed]", "1 of 2 in it")
+    change.(%{"name" => "Later"})
     toggle.(orange)
-    assert has_element?(view, "#collect button[aria-pressed=true]", "Orange flowers")
-    view |> element("#collect button", "Done") |> render_click()
-    refute render(view) =~ "2 selected"
+    assert has_element?(view, "#collect input[name=name][value=Later]")
+    assert has_element?(view, "#collect button[aria-checked=true]", "will be added")
+    change.(%{"project" => "new"})
+    save.(%{"name" => "Later", "new_project" => " Garden "})
+    html = render(view)
+    assert html =~ "Added to “Orange flowers”, “Later”. Now in the project “Garden”."
+    refute html =~ "2 selected"
+    assert Photos.count_photos(project: "Garden") == 2
 
     # In the full view, where typing a name mustn't reject the photo.
     render_click(view, "open_photo", %{"id" => "#{tulip.id}"})
@@ -48,16 +72,21 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     assert Photos.get_photo!(tulip.id).curation_status != "rejected"
     toggle.(orange)
     toggle.(orange)
-    view |> element("#collect button", "Done") |> render_click()
+    assert render(view) =~ "No changes yet"
+    save.(%{})
+    assert render(view) =~ "Nothing changed."
 
-    assert [%{count: 2, projects: ["Flowers"]}] = Collections.list_with_covers()
-    assert Photos.count_photos(project: "Flowers") == 3
-
-    # Narrow the gallery to it, and take a photo out.
-    html = render_click(view, "set_collection_filter", %{"collection" => "#{orange.id}"})
-    assert html =~ "2 photos"
+    # Out again.
+    {:ok, view, html} = live(conn, "/gallery?collection=#{orange.id}")
+    assert html =~ "Showing <b class=\"text-ink\">2</b> of 3 photos"
+    view |> element("#photo-#{rose.id} button", "Add to…") |> render_click()
+    view |> element("#collect button[phx-value-id='#{orange.id}']") |> render_click()
+    view |> form("#collect-form") |> render_submit()
+    assert render(view) =~ "Took out of “Orange flowers”."
+    refute has_element?(view, "#photo-#{rose.id}")
     render_click(view, "toggle_select", %{"id" => "#{lily.id}"})
-    assert render_click(view, "bulk_take_out") =~ "1 photo"
+    assert render_click(view, "bulk_take_out") =~ "No photos match all of that."
+    assert Photos.count_photos() == 3
   end
 
   test "add photos from the collection's page", %{conn: conn} do
@@ -80,6 +109,7 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     {:ok, view, _} = live(conn, "/gallery?add_to=new")
     render_click(view, "select_all")
     view |> element("#adding button", "Next (2)") |> render_click()
+    view |> form("#collect-form", %{"name" => "Later"}) |> render_change()
     view |> form("#collect-form", %{"name" => "Later", "type" => "book"}) |> render_submit()
     {path, _} = assert_redirect(view)
     {:ok, _, html} = live(conn, path)
@@ -196,7 +226,12 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
           path = Path.join(camera, name)
           File.write!(path, name)
           File.write!(path <> ".jpg", jpeg)
-          photo(name, %{source_path: path, file_path: path <> ".jpg"})
+
+          photo(name, %{
+            source_path: path,
+            file_path: path <> ".jpg",
+            original: %Original{width: 6000, height: 4000, format: "tiff", bits: 16}
+          })
         end
 
       {:ok, set} = collection("Hall/way", [a, b]) |> Collections.update(%{type: :print})
@@ -229,9 +264,9 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
       out = Path.join(out, "Hall way")
 
       assert File.read!(Path.join(out, "order.csv")) ==
-               "\uFEFFFile,Copies,Size,Fit,Paper,Frame,Mat\r\n" <>
-                 "a.tif,3,16 × 24 in,Fill the paper,Glossy,Oak,2 in mat\r\n" <>
-                 ~s("b, two.tif",1,5 × 7 in,Fill the paper,Glossy,No frame,2 in mat\r\n)
+               "\uFEFFFile,Copies,Size,Fit,Paper,Frame,Mat,Original,Pixels per inch\r\n" <>
+                 ~s(a.tif,3,16 × 24 in,Fill the paper,Glossy,Oak,2 in mat,"6000 × 4000 TIFF, 16-bit",250\r\n) <>
+                 ~s("b, two.tif",1,5 × 7 in,Fill the paper,Glossy,No frame,2 in mat,"6000 × 4000 TIFF, 16-bit",800\r\n)
 
       # Back to the same as the rest.
       render_click(view, "pick", %{"id" => "#{second.id}"})
@@ -241,6 +276,60 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
       view |> form("#export-form") |> render_submit(%{"folder" => out})
       assert_receive {:originals, %{state: :done, copied: 0}}, 2_000
       assert "order (2).csv" in File.ls!(out)
+    end
+
+    test "the kind of file limits how well it prints" do
+      print = struct!(Print, Print.root())
+      tiff = %Original{width: 4000, height: 6000, format: "tiff"}
+      jpeg = %{tiff | format: "jpeg"}
+      at = &Print.quality(%{print | size: &1}, &2)
+
+      assert for(s <- [:"8x12", :"16x24", :"24x36"], do: at.(s, tiff)) == [:best, :good, :fair]
+      assert at.(:"8x12", jpeg) == :good
+      assert at.(:"8x12", %{tiff | width: 800, height: 1200}) == :low
+      assert at.(:"8x12", nil) == :unknown
+      assert Print.largest(print, tiff) == :"20x30"
+      assert Print.largest(print, %{tiff | width: 100, height: 100}) == nil
+      # A square photo fills a long sheet by losing its sides.
+      square = %{tiff | width: 2400, height: 2400}
+      assert Print.ppi(%{print | size: :"8x12"}, square) == 200
+      assert Print.ppi(%{print | size: :"8x12", fit: :whole}, square) == 300
+    end
+
+    @tag :tmp_dir
+    test "prints are grouped by size and say what the original allows",
+         %{conn: conn, tmp_dir: dir} do
+      path = Path.join(dir, "old.nef")
+      File.write!(path, "raw")
+      raw = %{"width" => 6000, "height" => 4000, "format" => "raw", "bits" => 14}
+      FakeAiWorker.start(%{"/api/v1/exif" => {200, %{"captured_at" => nil, "original" => raw}}})
+      small = %Original{width: 1500, height: 1000, format: "jpeg"}
+
+      [old, web, lost] = [
+        photo("old", %{source_path: path}),
+        photo("web", %{original: small}),
+        photo("lost")
+      ]
+
+      {:ok, set} = collection("Hall", [old, web, lost]) |> Collections.update(%{type: :print})
+      {:ok, view, _} = live(conn, "/collections/#{set.id}")
+      # The one imported before this was kept gets looked up.
+      render_async(view, 2_000)
+      assert has_element?(view, "#photo-#{old.id}", "Best quality")
+      assert has_element?(view, "#photo-#{web.id}", "Too large for this file")
+      assert has_element?(view, "#photo-#{lost.id}", "Quality unknown")
+      assert render(view) =~ "1 photo won&#39;t look good this large."
+      assert Photos.get_photo!(old.id).original.bits == 14
+
+      [_, item, _] = Collections.items(set)
+      html = render_click(view, "pick", %{"id" => "#{item.id}"})
+      assert html =~ "Prints well up to 5 × 7 in."
+      assert has_element?(view, "#print-form option[disabled]", "24 × 36 in (too large)")
+      view |> element("#print-panel button", "Use 5 × 7 in") |> render_click()
+      assert has_element?(view, "#photo-#{web.id}", "Good quality")
+      assert has_element?(view, "section h2", "5 × 7 in")
+      assert has_element?(view, "section h2", "8 × 12 in")
+      refute render(view) =~ "won&#39;t look good"
     end
 
     test "each type starts with its own export choices, until you change them", %{conn: conn} do

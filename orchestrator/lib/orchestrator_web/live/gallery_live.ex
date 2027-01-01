@@ -10,13 +10,13 @@ defmodule OrchestratorWeb.GalleryLive do
 
   ## State
 
-    * `:filter` — `:all`, `:match`, `:no_match`, `:rated`, `:unrated`,
-      `:for_projects`, `:failed`, `:rejected`
-    * `:sort` — `:newest`, `:preference_desc`, `:preference_asc`,
-      `:rating_desc`
+    * `:filter` — `:all`, `:match` or `:no_match`, or the places `:failed` and
+      `:rejected`
+    * `:sort` — see `@sorts`
     * `:search` — substring filter on subject + mood
     * `:page` — current 1-indexed page
-    * `:project_filter` — project name to scope to, or `nil`
+    * `:project_filter` — a project's name, `:none` for photos without one, or `nil`
+    * `:library` — how many photos there are without narrowing
     * `:projects` — string list for the project chip selectors
     * `:tag_profile` — affinity map from `Photos.tag_affinity_profile/0`
     * `:selected` — `MapSet` of selected photo ids for bulk ops
@@ -69,6 +69,19 @@ defmodule OrchestratorWeb.GalleryLive do
     {"Not rated yet", "unrated"}
   ]
 
+  @tastes [{"Matches my taste", "match"}, {"Doesn't match", "no_match"}]
+
+  @sorts [
+    {"Best match first", "preference_desc"},
+    {"Worst match first", "preference_asc"},
+    {"Newest first", "newest"},
+    {"Most stars first", "rating_desc"},
+    {"Tags I like first", "vibe_desc"}
+  ]
+
+  # These aren't part of the library, but places of their own.
+  @places [:rejected, :failed]
+
   @doc """
   LiveView mount. Subscribes to `"photo_updates"` and primes every assign
   with empty/default values, then loads the first page.
@@ -92,7 +105,7 @@ defmodule OrchestratorWeb.GalleryLive do
     socket =
       socket
       |> assign(:filter, :all)
-      |> assign(:sort, :vibe_desc)
+      |> assign(:sort, :preference_desc)
       |> assign(:search, "")
       |> assign(:page, 1)
       |> assign(:project_filter, params["project"])
@@ -105,7 +118,6 @@ defmodule OrchestratorWeb.GalleryLive do
       )
       # Photos in the "Add to collection" window, and whether export is open.
       |> assign(:collecting, nil)
-      |> assign(:collected?, false)
       |> assign(:export_open, false)
       |> assign(:kind, nil)
       |> assign(:stars, nil)
@@ -124,18 +136,40 @@ defmodule OrchestratorWeb.GalleryLive do
 
   # ── helpers ──────────────────────────────────────────────────────────────
 
-  defp query_opts(socket) do
+  defp query_opts(socket),
+    do: [sort: socket.assigns.sort, page: socket.assigns.page] ++ showing(socket.assigns)
+
+  # Everything that decides which photos are shown.
+  defp showing(assigns) do
     [
-      filter: socket.assigns.filter,
-      sort: socket.assigns.sort,
-      search: socket.assigns.search,
-      page: socket.assigns.page,
-      project: socket.assigns.project_filter,
-      collection: socket.assigns.collection && socket.assigns.collection.id,
-      kind: socket.assigns.kind,
-      stars: socket.assigns.stars
+      filter: assigns.filter,
+      search: assigns.search,
+      project: assigns.project_filter,
+      collection: assigns.collection && assigns.collection.id,
+      kind: assigns.kind,
+      stars: assigns.stars
     ]
   end
+
+  # What's narrowing the photos down, as `{event value, label}`.
+  defp narrowed(assigns) do
+    label = fn options, value ->
+      Enum.find_value(options, fn {l, v} -> v == to_string(value) && l end)
+    end
+
+    [
+      project:
+        if(assigns.project_filter == :none, do: "Not in a project", else: assigns.project_filter),
+      collection: assigns.collection && assigns.collection.name,
+      kind: assigns.kind && label.(@kinds, assigns.kind),
+      stars: assigns.stars && label.(@star_filters, assigns.stars),
+      taste: label.(@tastes, assigns.filter),
+      search: if(assigns.search != "", do: "“#{assigns.search}”")
+    ]
+    |> Enum.filter(fn {_, label} -> label not in [nil, ""] end)
+  end
+
+  @everything [search: "", kind: nil, stars: nil, project_filter: nil, collection: nil]
 
   defp find_collection(id) do
     case Integer.parse(id || "") do
@@ -157,7 +191,8 @@ defmodule OrchestratorWeb.GalleryLive do
           MapSet.new()
       end
 
-    assign(socket, :added, added)
+    place = if socket.assigns.filter in @places, do: socket.assigns.filter, else: :all
+    assign(socket, added: added, library: Photos.count_photos(filter: place))
   end
 
   # The selection as seen on the page, not by id, so collections keep that order.
@@ -262,6 +297,7 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:tag_profile, Photos.tag_affinity_profile())
       |> update(:photos, fn photos -> Enum.reject(photos, &(&1.id == id)) end)
       |> update(:total, &(&1 - 1))
+      |> update(:library, &(&1 - 1))
       |> update(:selected, &MapSet.delete(&1, id))
 
     # Bring the next page's photos forward when this one runs out.
@@ -292,14 +328,12 @@ defmodule OrchestratorWeb.GalleryLive do
 
   ## Filtering & sorting
 
-    * `"set_filter"` — `%{"filter" => name}`. Filter tab click. Resets
-      `:selected` and reloads from page 1.
-    * `"set_sort"` — `%{"sort" => name}`. Sort dropdown.
+    * `"narrow"` — the row of dropdowns, and the sort order.
     * `"search"` — `%{"q" => string}`. Search box, as the user types.
-    * `"narrow"` — `%{"kind" => kind, "stars" => stars}`. The two dropdowns.
-    * `"clear_filters"` — reset search, dropdowns and project, keep the tab.
-    * `"set_project_filter"` — `%{"project" => name}`. Project chip in
-      the header (empty string clears).
+    * `"widen"` — `%{"what" => name}`. Drop one of what's narrowing it.
+    * `"show_all"` — drop all of it.
+    * `"go"` — `%{"to" => "rejected" | "failed" | "all"}`. Rejected photos and
+      ones without a description are places of their own, not filters.
     * `"page"` — `%{"n" => n}`. Pagination button.
 
   ## Full-size viewer
@@ -351,35 +385,11 @@ defmodule OrchestratorWeb.GalleryLive do
     * `{:noreply, socket}`
   """
   @impl Phoenix.LiveView
-  def handle_event("set_filter", %{"filter" => filter}, socket) do
-    atom =
-      case filter do
-        "match" -> :match
-        "no_match" -> :no_match
-        "rated" -> :rated
-        "unrated" -> :unrated
-        "failed" -> :failed
-        "rejected" -> :rejected
-        "for_projects" -> :for_projects
-        _ -> :all
-      end
+  def handle_event("go", %{"to" => place}, socket) do
+    filter = Enum.find(@places, :all, &(to_string(&1) == place))
 
-    socket = socket |> assign(:selected, MapSet.new())
-    {:noreply, reload(socket, filter: atom)}
-  end
-
-  @impl Phoenix.LiveView
-  def handle_event("set_sort", %{"sort" => sort}, socket) do
-    atom =
-      case sort do
-        "vibe_desc" -> :vibe_desc
-        "rating_desc" -> :rating_desc
-        "preference_desc" -> :preference_desc
-        "preference_asc" -> :preference_asc
-        _ -> :newest
-      end
-
-    {:noreply, reload(socket, sort: atom)}
+    {:noreply,
+     socket |> assign(:selected, MapSet.new()) |> reload([filter: filter] ++ @everything)}
   end
 
   @impl Phoenix.LiveView
@@ -389,15 +399,48 @@ defmodule OrchestratorWeb.GalleryLive do
 
   @impl Phoenix.LiveView
   def handle_event("narrow", params, socket) do
-    kind = if params["kind"] in Enum.map(@kinds, &elem(&1, 1)), do: params["kind"]
-    stars = if params["stars"] in Enum.map(@star_filters, &elem(&1, 1)), do: params["stars"]
-    {:noreply, reload(socket, kind: kind, stars: stars)}
+    pick = fn options, name ->
+      if params[name] in Enum.map(options, &elem(&1, 1)), do: params[name]
+    end
+
+    project =
+      case params["project"] do
+        "-" -> :none
+        "=" <> name -> name
+        _ -> nil
+      end
+
+    taste = if taste = pick.(@tastes, "taste"), do: String.to_existing_atom(taste), else: :all
+    filter = if socket.assigns.filter in @places, do: socket.assigns.filter, else: taste
+
+    {:noreply,
+     reload(socket,
+       project_filter: project,
+       collection: find_collection(params["collection"]),
+       kind: pick.(@kinds, "kind"),
+       stars: pick.(@star_filters, "stars"),
+       filter: filter,
+       sort: String.to_existing_atom(pick.(@sorts, "sort") || "preference_desc")
+     )}
   end
 
-  @impl Phoenix.LiveView
-  def handle_event("clear_filters", _params, socket) do
-    {:noreply,
-     reload(socket, search: "", kind: nil, stars: nil, project_filter: nil, collection: nil)}
+  def handle_event("widen", %{"what" => what}, socket) do
+    change =
+      case what do
+        "project" -> [project_filter: nil]
+        "collection" -> [collection: nil]
+        "kind" -> [kind: nil]
+        "stars" -> [stars: nil]
+        "search" -> [search: ""]
+        "taste" -> [filter: :all]
+      end
+
+    {:noreply, reload(socket, change)}
+  end
+
+  def handle_event("show_all", _params, %{assigns: %{filter: filter}} = socket) do
+    filter = if filter in @places, do: filter, else: :all
+    {:noreply, reload(socket, [filter: filter] ++ @everything)}
   end
 
   @impl Phoenix.LiveView
@@ -441,16 +484,6 @@ defmodule OrchestratorWeb.GalleryLive do
       end
 
     {:noreply, socket}
-  end
-
-  @impl Phoenix.LiveView
-  def handle_event("set_collection_filter", %{"collection" => id}, socket),
-    do: {:noreply, reload(socket, collection: find_collection(id))}
-
-  @impl Phoenix.LiveView
-  def handle_event("set_project_filter", %{"project" => p}, socket) do
-    project = if p == "", do: nil, else: p
-    {:noreply, reload(socket, project_filter: project)}
   end
 
   @impl Phoenix.LiveView
@@ -692,40 +725,43 @@ defmodule OrchestratorWeb.GalleryLive do
   def handle_info(:close_export, socket), do: {:noreply, assign(socket, :export_open, false)}
   def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
 
-  def handle_info(:collected, socket), do: {:noreply, assign(socket, :collected?, true)}
+  def handle_info({:collected, _, %{} = new}, %{assigns: %{adding: :new}} = socket),
+    do: {:noreply, push_navigate(socket, to: ~p"/collections/#{new.id}")}
 
-  def handle_info({:collected_in, collection}, %{assigns: %{adding: :new}} = socket),
-    do: {:noreply, push_navigate(socket, to: ~p"/collections/#{collection.id}")}
+  def handle_info({:collected, message, _new}, %{assigns: assigns} = socket) do
+    # The selection is done with, unless the window was for another photo.
+    done? = MapSet.equal?(MapSet.new(assigns.collecting || []), assigns.selected)
 
-  def handle_info({:collected_in, collection}, socket) do
     {:noreply,
      socket
-     |> put_flash(:info, "Added to your new collection “#{collection.name}”.")
-     |> assign(:collected?, true)
-     |> finish_collecting()}
+     |> put_flash(:info, message)
+     |> assign(collecting: nil, collections: Collections.list(), projects: Photos.list_projects())
+     |> assign(:selected, if(done?, do: MapSet.new(), else: assigns.selected))
+     |> then(&if(assigns.viewing, do: refresh_in_place(&1), else: load_photos(&1)))
+     |> assign_collections()}
   end
 
-  def handle_info(:close_collect, socket), do: {:noreply, finish_collecting(socket)}
+  def handle_info(:close_collect, socket), do: {:noreply, assign(socket, :collecting, nil)}
 
   def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
-  # The selection is done with once it's in a collection, but not if the window
-  # was for another photo or nothing came of it.
-  defp finish_collecting(%{assigns: %{collecting: ids, collected?: collected?}} = socket) do
-    used? = collected? and MapSet.equal?(MapSet.new(ids || []), socket.assigns.selected)
-
-    socket
-    |> assign(collecting: nil, collected?: false)
-    |> assign(collections: Collections.list(), projects: Photos.list_projects())
-    |> assign(:selected, if(used?, do: MapSet.new(), else: socket.assigns.selected))
-    |> then(
-      &if(collected? and &1.assigns.collection, do: load_photos(&1), else: refresh_in_place(&1))
-    )
-    |> assign_collections()
-  end
-
   defp kinds, do: @kinds
   defp star_filters, do: @star_filters
+  defp tastes, do: @tastes
+  defp sorts, do: @sorts
+
+  defp project_value(:none), do: "-"
+  defp project_value(nil), do: ""
+  defp project_value(name), do: "=" <> name
+
+  defp title(:rejected), do: "Rejected"
+  defp title(:failed), do: "No description"
+  defp title(_), do: "Gallery"
+
+  defp photos(1), do: "1 photo"
+  defp photos(n), do: "#{number(n)} photos"
+
+  defp number(n), do: n |> to_string() |> String.replace(~r/(?<=\d)(?=(\d{3})+$)/, ",")
 
   defp narrow_select do
     "cursor-pointer rounded-full border border-line bg-white py-2.5 pr-9 pl-5 font-sans text-sm focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
@@ -758,217 +794,170 @@ defmodule OrchestratorWeb.GalleryLive do
       <Layouts.site_header active={:gallery} flash={@flash} />
 
       <div class="px-6 py-8 md:px-10">
-        <div class="mb-6 flex flex-wrap items-baseline gap-3">
-          <h1 class="text-4xl font-black tracking-tight">Gallery</h1>
-          <span class="font-sans text-sm tabular-nums text-ink-soft">
-            {@total} {if @total == 1, do: "photo", else: "photos"}
-          </span>
-          <div :if={@filter != :rejected} class="ml-auto flex gap-3">
+        <% narrowed = narrowed(assigns) %>
+        <% place? = @filter in [:rejected, :failed] %>
+        <button
+          :if={place?}
+          type="button"
+          phx-click="go"
+          phx-value-to="all"
+          class="mb-2 font-sans text-sm text-ink-soft hover:text-ink"
+        >
+          ← Gallery
+        </button>
+        <div class="mb-6 flex flex-wrap items-end gap-x-6 gap-y-4">
+          <div>
+            <h1 class="text-4xl font-black tracking-tight">{title(@filter)}</h1>
+            <p id="showing" role="status" class="mt-1 font-sans text-sm tabular-nums text-ink-soft">
+              <%= if narrowed == [] do %>
+                All {photos(@library)}
+              <% else %>
+                Showing <b class="text-ink">{number(@total)}</b> of {photos(@library)}
+              <% end %>
+            </p>
+          </div>
+          <div class="ml-auto flex flex-wrap items-center gap-3 font-sans text-sm">
             <button
-              :if={!@adding}
+              :if={!@adding and !place?}
               type="button"
               phx-click="start_adding"
-              class="rounded-full border border-line bg-white px-5 py-3 font-sans text-sm font-semibold transition-colors hover:bg-kitty-soft"
+              class="rounded-full border border-line bg-white px-5 py-3 font-semibold transition-colors hover:bg-kitty-soft"
             >
               + New collection
             </button>
             <button
-              :if={MapSet.size(@selected) == 0 and (@collection || @project_filter not in [nil, ""])}
+              :if={MapSet.size(@selected) == 0 and narrowed != [] and @total > 0 and !place?}
               type="button"
               phx-click="open_export"
-              class="rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
+              class="rounded-full bg-kitty px-6 py-3 font-semibold transition hover:brightness-95"
             >
-              Export
+              Export {if @total == 1, do: "this one", else: "these #{number(@total)}"}
             </button>
           </div>
         </div>
 
-        <%!-- Search + Sort bar --%>
-        <div class="mb-5 flex flex-wrap items-center gap-3">
-          <form phx-change="search" phx-submit="search" class="relative min-w-64 flex-1">
-            <input
-              type="text"
-              aria-label="Search photos"
-              autocomplete="off"
-              placeholder="Search descriptions, moods, tags, projects or file names"
-              value={@search}
-              phx-debounce="300"
-              name="q"
-              class="w-full rounded-full border border-line bg-white px-5 py-2.5 font-sans text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
-            />
-            <%= if @search != "" do %>
-              <button
-                type="button"
-                phx-click="search"
-                phx-value-q=""
-                aria-label="Clear search"
-                class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 font-sans text-sm"
-              >
-                ×
-              </button>
-            <% end %>
-          </form>
-          <form phx-change="narrow" class="flex flex-wrap gap-3">
-            <select
-              name="kind"
-              aria-label="Kind of photo"
-              class={[narrow_select(), @kind && "bg-kitty-soft"]}
-            >
-              <option value="">Any kind</option>
-              {Phoenix.HTML.Form.options_for_select(kinds(), @kind)}
-            </select>
-            <select
-              name="stars"
-              aria-label="Stars"
-              class={[narrow_select(), @stars && "bg-kitty-soft"]}
-            >
-              <option value="">Rated or not</option>
-              {Phoenix.HTML.Form.options_for_select(star_filters(), @stars)}
-            </select>
-          </form>
-          <form phx-change="set_sort">
-            <select name="sort" aria-label="Sort by" class={narrow_select()}>
-              <option value="vibe_desc" selected={@sort == :vibe_desc}>Vibe ↓</option>
-              <option value="newest" selected={@sort == :newest}>Newest</option>
-              <option value="preference_desc" selected={@sort == :preference_desc}>
-                Preference ↓
-              </option>
-              <option value="preference_asc" selected={@sort == :preference_asc}>Preference ↑</option>
-              <option value="rating_desc" selected={@sort == :rating_desc}>Rating ↓</option>
-            </select>
-          </form>
-          <button
-            :if={
-              @search != "" or @kind != nil or @stars != nil or @project_filter not in [nil, ""] or
-                @collection != nil
+        <form
+          id="search"
+          phx-change="search"
+          phx-submit="search"
+          class="relative mb-3"
+        >
+          <input
+            type="text"
+            aria-label="Search photos"
+            autocomplete="off"
+            placeholder="Search descriptions, moods, tags, projects or file names"
+            value={@search}
+            phx-debounce="300"
+            name="q"
+            class="w-full rounded-full border border-line bg-white px-5 py-3 font-sans text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+          />
+        </form>
+        <form id="narrow" phx-change="narrow" class="mb-4 flex flex-wrap items-center gap-2">
+          <select
+            :for={
+              {name, label, any, options, value} <- [
+                {"project", "Project", "Any project",
+                 [{"Not in a project", "-"} | Enum.map(@projects, &{&1, "=" <> &1})],
+                 project_value(@project_filter)},
+                {"collection", "Collection", "Any collection",
+                 Enum.map(@collections, &{&1.name, &1.id}), @collection && @collection.id},
+                {"kind", "Kind of photo", "Any kind", kinds(), @kind},
+                {"stars", "Stars", "Any rating", star_filters(), @stars},
+                {"taste", "Taste", "Any match", tastes(), @filter}
+              ]
             }
-            phx-click="clear_filters"
-            class="rounded-full px-4 py-2.5 font-sans text-sm font-semibold text-ink transition-colors hover:bg-kitty-soft"
+            :if={options != [] and !(name == "taste" and place?)}
+            name={name}
+            aria-label={label}
+            class={[
+              narrow_select(),
+              Keyword.has_key?(narrowed, String.to_existing_atom(name)) &&
+                "!border-kitty bg-kitty-soft font-semibold"
+            ]}
           >
-            Clear filters
+            <option value="">{any}</option>
+            {Phoenix.HTML.Form.options_for_select(options, value)}
+          </select>
+          <label class="ml-auto flex items-center gap-2 font-sans text-sm text-ink-soft">
+            Sort
+            <select name="sort" class={[narrow_select(), "text-ink"]}>
+              {Phoenix.HTML.Form.options_for_select(sorts(), @sort)}
+            </select>
+          </label>
+        </form>
+
+        <div
+          :if={narrowed != []}
+          id="narrowed"
+          class="mb-5 flex flex-wrap items-center gap-2 font-sans text-sm"
+        >
+          <span class="text-ink-soft">Only showing</span>
+          <button
+            :for={{what, label} <- narrowed}
+            type="button"
+            phx-click="widen"
+            phx-value-what={what}
+            aria-label={"Stop narrowing by #{label}"}
+            class="max-w-full truncate rounded-full bg-cinna-soft px-3 py-1.5 font-semibold transition-colors hover:bg-cinna/50"
+          >
+            {label} <span class="ml-1 text-ink-soft">×</span>
+          </button>
+          <button type="button" phx-click="show_all" class="px-2 py-1.5 font-semibold underline">
+            Show all photos
           </button>
         </div>
 
-        <%!-- Filter Tabs --%>
-        <div class="mb-5 flex gap-1.5 overflow-x-auto pb-1">
-          <%= for {label, value} <- [
-          {"All", :all},
-          {"For projects", :for_projects},
-          {"Match", :match}, {"No match", :no_match},
-          {"Bursts", ~p"/duplicates?show=bursts"},
-          {"Copies", ~p"/duplicates?show=copies"},
-          {"Rejected", :rejected}, {"No description", :failed}
-        ] do %>
-            <.link
-              :if={is_binary(value)}
-              navigate={value}
-              class="shrink-0 whitespace-nowrap rounded-full px-4 py-2 font-sans text-sm text-ink-soft transition-colors hover:bg-kitty-soft hover:text-ink"
-            >
-              {label}
-            </.link>
-            <button
-              :if={is_atom(value)}
-              phx-click="set_filter"
-              phx-value-filter={value}
-              class={[
-                "shrink-0 whitespace-nowrap rounded-full px-4 py-2 font-sans text-sm transition-colors",
-                @filter == value && "bg-kitty font-semibold text-ink",
-                @filter != value && "text-ink-soft hover:bg-kitty-soft hover:text-ink"
-              ]}
-            >
-              {label}
-            </button>
-          <% end %>
-        </div>
-
-        <%!-- Rejected tab actions --%>
-        <%= if @filter == :rejected and @total > 0 do %>
-          <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
-            <p class="font-sans text-xs text-red-600 flex-1">
-              {@total} photo{if @total != 1, do: "s"} in trash. Click
-              <span class="font-bold">restore</span>
-              to bring one back, or <span class="font-bold">empty trash</span>
-              to hard-delete the files.
-            </p>
-            <button
-              phx-click="empty_trash"
-              data-confirm={"Hard-delete all #{@total} rejected photos? This removes the files from disk."}
-              class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
-            >
-              Empty Trash
-            </button>
-          </div>
-        <% end %>
-
-        <%!-- Failed tab actions --%>
-        <%= if @filter == :failed and @total > 0 do %>
-          <div class="flex items-center gap-4 mb-6 p-3 border border-red-200 bg-red-50/50">
-            <p class="font-sans text-xs text-red-600 flex-1">
-              {@total} photo{if @total != 1, do: "s"} couldn't be described. You can still rate them.
-            </p>
-            <button
-              phx-click="retry_all_failed"
-              data-confirm="Re-queue all #{@total} failed photos?"
-              class="font-sans text-[10px] uppercase tracking-widest text-red-700 border border-red-300 px-3 py-1.5 hover:border-red-600 transition-colors shrink-0"
-            >
-              Retry All
-            </button>
-          </div>
-        <% end %>
-
-        <%!-- Project filter --%>
-        <%= if @projects != [] do %>
-          <div class="flex items-center gap-2 mb-6 flex-wrap">
-            <span class="mr-1 shrink-0 font-sans text-sm text-ink-soft">
-              Project
-            </span>
-            <button
-              phx-click="set_project_filter"
-              phx-value-project=""
-              class={[
-                "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
-                is_nil(@project_filter) && "bg-cinna font-semibold text-ink",
-                !is_nil(@project_filter) &&
-                  "bg-cinna-soft text-ink hover:bg-cinna/50"
-              ]}
-            >
-              All
-            </button>
-            <%= for proj <- @projects do %>
-              <button
-                phx-click="set_project_filter"
-                phx-value-project={proj}
-                class={[
-                  "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
-                  @project_filter == proj && "bg-cinna font-semibold text-ink",
-                  @project_filter != proj &&
-                    "bg-cinna-soft text-ink hover:bg-cinna/50"
-                ]}
-              >
-                {proj}
-              </button>
-            <% end %>
-          </div>
-        <% end %>
+        <p :if={!place?} class="mb-5 font-sans text-sm text-ink-soft">
+          Tidy up:
+          <.link navigate={~p"/duplicates?show=bursts"} class="underline hover:text-ink">
+            Bursts
+          </.link>
+          ·
+          <.link navigate={~p"/duplicates?show=copies"} class="underline hover:text-ink">
+            Copies
+          </.link>
+          ·
+          <button
+            type="button"
+            phx-click="go"
+            phx-value-to="rejected"
+            class="underline hover:text-ink"
+          >
+            Rejected
+          </button>
+          ·
+          <button type="button" phx-click="go" phx-value-to="failed" class="underline hover:text-ink">
+            No description
+          </button>
+        </p>
 
         <div
-          :if={@collections != []}
-          class="mb-6 flex flex-wrap items-center gap-2"
+          :if={place? and @library > 0}
+          class="mb-6 flex flex-wrap items-center gap-4 rounded-2xl bg-purin-soft px-5 py-4 font-sans text-sm"
         >
-          <span class="mr-1 shrink-0 font-sans text-sm text-ink-soft">Collection</span>
+          <p class="flex-1 basis-64">
+            {if @filter == :rejected,
+              do:
+                "Photos you turned down. Restore any you want back. Your original files are safe either way.",
+              else: "These couldn't be described. You can still rate and sort them."}
+          </p>
           <button
-            :for={{label, id} <- [{"Any", ""} | Enum.map(@collections, &{&1.name, &1.id})]}
-            phx-click="set_collection_filter"
-            phx-value-collection={id}
-            class={[
-              "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
-              if((@collection && @collection.id) == if(id == "", do: nil, else: id),
-                do: "bg-kitty font-semibold text-ink",
-                else: "bg-kitty-soft text-ink hover:bg-kitty/50"
-              )
-            ]}
+            :if={@filter == :rejected}
+            type="button"
+            phx-click="empty_trash"
+            data-confirm={"Delete all #{photos(@library)} in Rejected from Fineshyt for good? This can't be undone. Your original files stay where they are."}
+            class="rounded-full border border-red-300 bg-white px-5 py-2.5 text-red-700 hover:bg-red-50"
           >
-            {label}
+            Delete all {number(@library)} for good
+          </button>
+          <button
+            :if={@filter == :failed}
+            type="button"
+            phx-click="retry_all_failed"
+            class="rounded-full border border-line bg-white px-5 py-2.5 hover:bg-kitty-soft"
+          >
+            Try all {number(@library)} again
           </button>
         </div>
 
@@ -1018,6 +1007,15 @@ defmodule OrchestratorWeb.GalleryLive do
           <div class="sticky top-20 z-30 mb-4 flex flex-col md:flex-row md:flex-wrap md:items-center gap-3 rounded-2xl border border-line bg-white p-3 shadow-lg shadow-ink/10">
             <p class="shrink-0 px-2 font-sans text-sm font-semibold text-ink">
               {MapSet.size(@selected)} selected
+              <span
+                :if={
+                  (hidden = Enum.count(@selected, fn id -> !Enum.any?(@photos, &(&1.id == id)) end)) >
+                    0
+                }
+                class="font-normal text-ink-soft"
+              >
+                ({hidden} not on this page)
+              </span>
             </p>
 
             <button
@@ -1065,80 +1063,79 @@ defmodule OrchestratorWeb.GalleryLive do
           </div>
         <% end %>
 
-        <%= if @filter not in [:bursts, :copies] do %>
-          <%!-- Keyboard hint --%>
-          <p :if={!@adding} class="mb-4 font-sans text-xs text-ink-soft">
-            Click a photo to see it in full, with its tags and details.
-          </p>
+        <%!-- Keyboard hint --%>
+        <p :if={!@adding} class="mb-4 font-sans text-xs text-ink-soft">
+          Click a photo to see it in full, with its tags and details.
+        </p>
 
-          <button
-            :if={@new_photos > 0}
-            phx-click="show_new_photos"
-            class="mb-4 rounded-full bg-kitty px-5 py-2 font-sans text-sm font-semibold text-ink transition-colors hover:bg-[#ff9fb6]"
-          >
-            Show {@new_photos} new {if @new_photos == 1, do: "photo", else: "photos"}
-          </button>
+        <button
+          :if={@new_photos > 0}
+          phx-click="show_new_photos"
+          class="mb-4 rounded-full bg-kitty px-5 py-2 font-sans text-sm font-semibold text-ink transition-colors hover:bg-[#ff9fb6]"
+        >
+          Show {@new_photos} new {if @new_photos == 1, do: "photo", else: "photos"}
+        </button>
 
-          <%!-- Gallery Grid --%>
-          <%= if @photos == [] do %>
-            <div class="text-center py-24 text-gray-400 font-serif italic text-xl">
-              <%= cond do %>
-                <% @total == 0 -> %>
-                  <Layouts.bow class="mx-auto mb-5 h-10 w-16" /> No photos yet.
-                  <.link navigate={~p"/"} class="border-b border-gray-400">
-                    Import some.
-                  </.link>
-                <% @search != "" -> %>
-                  No photos match "{@search}".
-                <% true -> %>
-                  No photos match this filter.
-              <% end %>
-            </div>
-          <% else %>
-            <div class="grid grid-cols-2 gap-x-5 gap-y-9 md:grid-cols-3 lg:grid-cols-4">
-              <%= for photo <- @photos do %>
-                <% vibe = Photos.vibe_score(photo, @tag_profile) %>
-                <% selected? = MapSet.member?(@selected, photo.id) %>
-                <.photo_card
-                  photo={photo}
-                  score={vibe || photo.preference_score}
-                  match={(photo.preference_score || 0) >= @match_threshold}
-                  selected={selected?}
-                  choosing={@adding != nil}
-                  chosen_before={photo.id in @added}
-                />
-              <% end %>
-            </div>
-
-            <%!-- Pagination --%>
-            <%= if @pages > 1 do %>
-              <div class="mt-12 flex items-center justify-center gap-2 font-sans text-sm">
-                <%= if @page > 1 do %>
-                  <button
-                    phx-click="page"
-                    phx-value-n={@page - 1}
-                    class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
-                  >
-                    ← Prev
-                  </button>
-                <% end %>
-                <span class="px-4 py-2 text-ink-soft tabular-nums">
-                  {@page} / {@pages}
-                </span>
-                <%= if @page < @pages do %>
-                  <button
-                    phx-click="page"
-                    phx-value-n={@page + 1}
-                    class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
-                  >
-                    Next →
-                  </button>
-                <% end %>
-              </div>
+        <%!-- Gallery Grid --%>
+        <%= if @photos == [] do %>
+          <div class="text-center py-24 text-gray-400 font-serif italic text-xl">
+            <%= cond do %>
+              <% narrowed != [] -> %>
+                No photos match all of that.
+                <button phx-click="show_all" class="border-b border-gray-400">
+                  Show all {photos(@library)}
+                </button>
+              <% place? -> %>
+                Nothing here.
+              <% true -> %>
+                <Layouts.bow class="mx-auto mb-5 h-10 w-16" /> No photos yet.
+                <.link navigate={~p"/"} class="border-b border-gray-400">
+                  Import some.
+                </.link>
             <% end %>
+          </div>
+        <% else %>
+          <div class="grid grid-cols-2 gap-x-5 gap-y-9 md:grid-cols-3 lg:grid-cols-4">
+            <%= for photo <- @photos do %>
+              <% selected? = MapSet.member?(@selected, photo.id) %>
+              <.photo_card
+                photo={photo}
+                score={photo.preference_score}
+                match={photo.manual_match || (photo.preference_score || 0) >= @match_threshold}
+                selected={selected?}
+                choosing={@adding != nil}
+                chosen_before={photo.id in @added}
+              />
+            <% end %>
+          </div>
+
+          <%!-- Pagination --%>
+          <%= if @pages > 1 do %>
+            <div class="mt-12 flex items-center justify-center gap-2 font-sans text-sm">
+              <%= if @page > 1 do %>
+                <button
+                  phx-click="page"
+                  phx-value-n={@page - 1}
+                  class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
+                >
+                  ← Prev
+                </button>
+              <% end %>
+              <span class="px-4 py-2 text-ink-soft tabular-nums">
+                {@page} / {@pages}
+              </span>
+              <%= if @page < @pages do %>
+                <button
+                  phx-click="page"
+                  phx-value-n={@page + 1}
+                  class="rounded-full border border-line bg-white px-5 py-2 hover:bg-kitty-soft transition-colors"
+                >
+                  Next →
+                </button>
+              <% end %>
+            </div>
           <% end %>
         <% end %>
-        <%!-- /if @filter not in [:bursts, :copies] --%>
 
         <% selection? = MapSet.size(@selected) > 0 %>
         <.live_component
@@ -1148,16 +1145,11 @@ defmodule OrchestratorWeb.GalleryLive do
             cond do
               selection? -> "Selected photos"
               @collection -> @collection.name
-              true -> @project_filter || ""
+              is_binary(@project_filter) and @project_filter != "" -> @project_filter
+              true -> "Gallery photos"
             end
           }
-          scope={
-            cond do
-              selection? -> [ids: MapSet.to_list(@selected)]
-              @collection -> [collection: @collection.id]
-              true -> [project: @project_filter]
-            end
-          }
+          scope={if selection?, do: [ids: MapSet.to_list(@selected)], else: showing(assigns)}
           collection={if selection?, do: nil, else: @collection}
           open={@export_open}
         />
@@ -1174,7 +1166,7 @@ defmodule OrchestratorWeb.GalleryLive do
           zoomed={@zoomed}
           index={Enum.find_index(@photos, &(&1.id == @viewing.id)) || 0}
           count={length(@photos)}
-          score={Photos.vibe_score(@viewing, @tag_profile) || @viewing.preference_score}
+          score={@viewing.preference_score}
           collections={@viewing_in}
           covered={@collecting != nil}
         />

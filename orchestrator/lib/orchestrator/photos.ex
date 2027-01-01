@@ -161,12 +161,15 @@ defmodule Orchestrator.Photos do
 
   @doc """
   What `Orchestrator.Originals` needs of every photo that isn't rejected. Takes
-  `:project`, `:collection`, `:stars` and `:ids`, and keeps the collection's or
-  the ids' order.
+  what `list_photos/1` does to narrow them, `:ids`, and `:at_least` a number of
+  stars. Keeps the collection's or the ids' order.
   """
   def list_for_export(opts) do
+    filter = opts[:filter] || :all
+
     photos =
-      base_query(:all)
+      base_query(filter)
+      |> apply_filter(filter)
       |> narrow(opts)
       |> order_by([p], p.id)
       |> select([p], struct(p, [:id, :source_path, :file_path]))
@@ -293,6 +296,7 @@ defmodule Orchestrator.Photos do
     |> apply_ids(opts[:ids])
     |> apply_kind(opts[:kind])
     |> apply_stars(opts[:stars])
+    |> apply_stars(opts[:at_least])
     |> apply_search(opts[:search] || "")
   end
 
@@ -317,6 +321,10 @@ defmodule Orchestrator.Photos do
 
   defp apply_project_filter(q, nil), do: q
   defp apply_project_filter(q, ""), do: q
+
+  defp apply_project_filter(q, :none),
+    do: where(q, [p], is_nil(p.project) or p.project == "")
+
   defp apply_project_filter(q, p), do: where(q, [photo], photo.project == ^p)
 
   @doc """
@@ -344,6 +352,10 @@ defmodule Orchestrator.Photos do
         order_by: p.project
     )
   end
+
+  @doc "Remember what the original holds, for a photo that doesn't know yet."
+  def set_original(id, original),
+    do: Repo.update_all(from(p in Photo, where: p.id == ^id), set: [original: original])
 
   # Every word has to match, in any order and any field. Matching from the
   # start of a word keeps "cat" from finding "location".

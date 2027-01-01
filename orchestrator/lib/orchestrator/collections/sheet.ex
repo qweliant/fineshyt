@@ -7,6 +7,7 @@ defmodule Orchestrator.Collections.Sheet do
 
   alias Orchestrator.Collections
   alias Orchestrator.Collections.{Collection, Item, Print, Type}
+  alias Orchestrator.Photos.Original
 
   @doc """
   `{file name, function}` for `Orchestrator.Originals.start/4`, or `nil` if the
@@ -36,7 +37,9 @@ defmodule Orchestrator.Collections.Sheet do
       {"Fit", &Print.label(:fit, print.(&1).fit)},
       {"Paper", &Print.label(:paper, print.(&1).paper)},
       {"Frame", &Print.label(:frame, print.(&1).frame)},
-      {"Mat", &Print.mat_name(print.(&1).mat)}
+      {"Mat", &Print.mat_name(print.(&1).mat)},
+      {"Original", &(&1.photo.original && Original.describe(&1.photo.original))},
+      {"Pixels per inch", &(&1.photo.original && Print.ppi(print.(&1), &1.photo.original))}
     ]
   end
 

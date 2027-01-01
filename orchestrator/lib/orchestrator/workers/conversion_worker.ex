@@ -33,6 +33,7 @@ defmodule Orchestrator.Workers.ConversionWorker do
   require Logger
 
   alias Orchestrator.{AiWorker, ErrorLog, Ingest, Photos, RawPreview}
+  alias Orchestrator.Photos.Original
 
   @worker_name "ConversionWorker"
 
@@ -110,7 +111,8 @@ defmodule Orchestrator.Workers.ConversionWorker do
           technical_score: body["technical_score"],
           sharpness_score: body["sharpness_score"],
           exposure_score: body["exposure_score"],
-          captured_at: captured_at || body["captured_at"]
+          captured_at: captured_at || body["captured_at"],
+          original: original(file_path, body["original"])
         }
 
         case Ingest.add_photo(attrs, ref) do
@@ -142,6 +144,18 @@ defmodule Orchestrator.Workers.ConversionWorker do
 
         {:error, inspect(reason)}
     end
+  end
+
+  # For a RAW only its preview was converted, so ask about the file itself. If
+  # Python can't see it, its preview usually has the same size.
+  defp original(file_path, converted) do
+    if RawPreview.raw?(file_path),
+      do:
+        Original.read(file_path) ||
+          Original.new(
+            converted && %{converted | "format" => "raw", "bits" => nil, "profile" => nil}
+          ),
+      else: Original.new(converted)
   end
 
   # Returns the response and, for a RAW preview, the date from the RAW.

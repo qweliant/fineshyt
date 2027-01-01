@@ -5,11 +5,12 @@ from io import BytesIO
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageCms, TiffImagePlugin
 
 from fineshyt_ai.domain import convert, curate
 from fineshyt_ai.imaging.convert import unique_output_path
 from fineshyt_ai.imaging.exif import extract_captured_at
+from fineshyt_ai.imaging.original import describe
 from fineshyt_ai.transports.http.app import app
 
 
@@ -95,3 +96,51 @@ def test_sideways_photos_are_turned_upright(tmp_path, monkeypatch):
         assert out.size == (40, 60)
         assert out.getpixel((20, 5)) < 60 < 200 < out.getpixel((20, 50))
     assert post(rotate=0).size == (60, 40)
+
+
+def test_originals_are_described(tmp_path, monkeypatch):
+    monkeypatch.setattr(convert, "STATIC_UPLOADS_DIR", tmp_path / "out")
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    tag = Image.Exif()
+    tag[274] = 6  # Taken sideways.
+    path = tmp_path / "a.tif"
+    Image.new("RGB", (60, 40)).save(path, exif=tag, icc_profile=srgb)
+    client = TestClient(app)
+    expected = {"width": 40, "height": 60, "format": "tiff", "bits": 8}
+
+    exif = client.post("/api/v1/exif", json={"file_path": str(path)}).json()["original"]
+    assert expected.items() <= exif.items()
+    assert "sRGB" in exif["profile"]
+    res = client.post("/api/v1/convert", data={"path": str(path)}).json()
+    assert res["original"] == exif
+
+    jpg = tmp_path / "a.jpg"
+    Image.new("RGB", (60, 40)).save(jpg, exif=tag)
+    assert describe(jpg, ".jpg").model_dump(exclude_none=True) == expected | {"format": "jpeg"}
+
+    Image.new("I;16", (30, 20)).save(path)
+    assert describe(path, ".tif").bits == 16
+    path.write_bytes(b"not a photo")
+    assert describe(path, ".tif") is None
+    assert describe(path, ".nef") is None
+
+
+def test_a_raw_is_described_as_seen(tmp_path):
+    path = tmp_path / "a.dng"
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[262] = 32803  # Color filter array
+    tags[271], tags[272], tags[50708] = "Make", "Model", "Make Model"
+    tags[274] = 6  # Taken sideways
+    for tag, kind, value in [
+        (33421, 3, (2, 2)),
+        (33422, 1, b"\x00\x01\x01\x02"),
+        (50706, 1, b"\x01\x04\x00\x00"),
+        (50717, 4, 16383),
+    ]:
+        tags.tagtype[tag] = kind
+        tags[tag] = value
+    Image.new("I;16", (640, 480), 900).save(path, "TIFF", tiffinfo=tags)
+
+    original = describe(path, ".dng")
+    assert (original.width, original.height) == (480, 640)
+    assert (original.format, original.bits) == ("raw", 14)

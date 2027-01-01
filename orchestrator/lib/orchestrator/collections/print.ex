@@ -6,6 +6,8 @@ defmodule Orchestrator.Collections.Print do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Orchestrator.Photos.Original
+
   # Short side and long side, in inches.
   @sizes [
     "4x6": {4, 6},
@@ -26,6 +28,9 @@ defmodule Orchestrator.Collections.Print do
   @fits [fill: "Fill the paper", whole: "Whole photo"]
   @mats [0, 1, 2, 3, 4]
   @frame_width 0.75
+
+  # Pixels per inch it takes, best first.
+  @qualities [best: 300, good: 200, fair: 150, low: 0]
 
   @type t :: %__MODULE__{}
 
@@ -86,6 +91,41 @@ defmodule Orchestrator.Collections.Print do
       outer_width: width + 2 * around,
       outer_height: height + 2 * around
     }
+  end
+
+  @doc "How many of the original's pixels end up in an inch of paper."
+  def ppi(%__MODULE__{} = print, %Original{width: width, height: height}) do
+    {short, long} = @sizes[print.size]
+    {a, b} = {min(width, height) / short, max(width, height) / long}
+    # Filling the paper crops the side that has more to give.
+    round(if print.fit == :fill, do: min(a, b), else: max(a, b))
+  end
+
+  @doc """
+  `:best`, `:good`, `:fair` or `:low`, or `:unknown` without the original.
+
+  The size decides, up to what the kind of file allows: a JPEG has lost detail
+  and smooth tones that no number of pixels brings back, so it's at most good.
+  """
+  def quality(_print, nil), do: :unknown
+
+  def quality(print, %Original{} = original) do
+    ppi = ppi(print, original)
+    {quality, _} = Enum.find(@qualities, fn {_, least} -> ppi >= least end)
+    if quality == :best and not Original.lossless?(original), do: :good, else: quality
+  end
+
+  @doc "The largest size the original prints well at, or `nil` if none."
+  def largest(print, original) do
+    @sizes
+    |> Enum.filter(fn {size, _} -> quality(%{print | size: size}, original) in [:best, :good] end)
+    |> Enum.max_by(fn {_, {short, long}} -> short * long end, fn -> {nil, nil} end)
+    |> elem(0)
+  end
+
+  def area(%__MODULE__{size: size}) do
+    {short, long} = @sizes[size]
+    short * long
   end
 
   defp flip(pairs), do: for({id, label} <- pairs, do: {label, id})

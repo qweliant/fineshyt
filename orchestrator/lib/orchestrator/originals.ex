@@ -77,7 +77,7 @@ defmodule Orchestrator.Originals do
   # What to copy, and what to call it.
   defp photos(scope, export) do
     photos =
-      Photos.list_for_export(if export.stars == :four, do: [stars: "4"] ++ scope, else: scope)
+      Photos.list_for_export(if export.stars == :four, do: [at_least: "4"] ++ scope, else: scope)
 
     digits = max(length(Integer.digits(length(photos))), 2)
 

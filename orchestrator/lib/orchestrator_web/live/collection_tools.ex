@@ -4,10 +4,11 @@ defmodule OrchestratorWeb.CollectionTools do
   use OrchestratorWeb, :html
 
   alias Orchestrator.Collections.Print
+  alias Orchestrator.Photos.Original
 
   @frame_colors %{black: "#1d1a1b", white: "#f6f4f0", oak: "#c79a63", walnut: "#5b3b27"}
   # The tallest or widest piece is this many pixels; the rest are to scale.
-  @largest 320
+  @largest 300
 
   @doc "Pixels per inch that make the largest of these `{print, landscape?}` fit."
   def scale([]), do: 1
@@ -74,45 +75,68 @@ defmodule OrchestratorWeb.CollectionTools do
   end
 
   attr :print, :map, required: true
-  attr :item, :map, default: nil, doc: "the photo being changed, or nil for all"
+  attr :original, :map, required: true
+  attr :class, :any, default: nil
 
+  @doc "How well the original holds up at the size, in a word or two."
+  def quality(assigns) do
+    assigns = assign(assigns, :quality, Print.quality(assigns.print, assigns.original))
+
+    ~H"""
+    <span class={["inline-flex items-center gap-1.5", @class]}>
+      <span
+        aria-hidden="true"
+        class={[
+          "size-2 shrink-0 rounded-full",
+          case @quality do
+            :best -> "bg-[#2e7d4f]"
+            :good -> "bg-[#2e7d4f]"
+            :fair -> "bg-[#e0a100]"
+            :low -> "bg-[#a3324f]"
+            :unknown -> "border border-ink-soft"
+          end
+        ]}
+      />
+      {case @quality do
+        :best -> "Best quality"
+        :good -> "Good quality"
+        :fair -> "Soft up close"
+        :low -> "Too large for this file"
+        :unknown -> "Quality unknown"
+      end}
+    </span>
+    """
+  end
+
+  attr :print, :map, required: true
+  attr :item, :map, default: nil, doc: "the photo being changed, or nil for all"
+  attr :count, :integer, required: true
+
+  @doc "The print settings of all photos, or of the one that was clicked."
   def print_form(assigns) do
     ~H"""
-    <form
-      id="print-form"
-      phx-change="print"
-      phx-submit="print"
-      class="sticky top-20 z-30 mb-8 rounded-3xl border border-line bg-white p-5 font-sans text-sm shadow-lg shadow-ink/10"
+    <aside
+      id="print-panel"
+      class="rounded-3xl border border-line bg-white p-5 font-sans text-sm lg:sticky lg:top-24 lg:max-h-[calc(100dvh-7rem)] lg:overflow-y-auto"
     >
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <p :if={!@item}>
-          <b class="mr-1">All photos.</b>
-          <span class="text-ink-soft">Click one to make it different from the rest.</span>
-        </p>
-        <p :if={@item}>
-          <b class="mr-1">Just the one you clicked.</b>
-          <span class="text-ink-soft">The others stay as they are.</span>
-        </p>
-        <div :if={@item} class="flex gap-2">
-          <button
-            :if={@item.print}
-            type="button"
-            phx-click="print_like_rest"
-            class="rounded-full border border-line px-4 py-2 hover:bg-kitty-soft"
-          >
-            Same as the rest
-          </button>
-          <button
-            type="button"
-            phx-click="pick"
-            phx-value-id=""
-            class="rounded-full bg-kitty px-4 py-2 font-semibold"
-          >
-            Back to all photos
-          </button>
-        </div>
+      <div :if={!@item}>
+        <h2 class="text-base font-bold">All {@count} photos</h2>
+        <p class="mt-1 text-ink-soft">Click a photo to give it its own settings.</p>
       </div>
-      <div class="flex flex-wrap gap-4">
+      <div :if={@item}>
+        <button type="button" phx-click="pick" phx-value-id="" class="text-ink-soft hover:text-ink">
+          ← All photos
+        </button>
+        <div class="mt-3 flex items-center gap-3">
+          <img src={@item.photo.url} alt="" class="size-14 shrink-0 rounded-lg object-cover" />
+          <h2 class="line-clamp-2 min-w-0 text-base font-bold">
+            {@item.photo.subject || "This photo"}
+          </h2>
+        </div>
+        <.original_details print={@print} original={@item.photo.original} />
+      </div>
+
+      <form id="print-form" phx-change="print" phx-submit="print" class="mt-5 space-y-4">
         <label
           :for={
             {field, label} <- [
@@ -123,20 +147,21 @@ defmodule OrchestratorWeb.CollectionTools do
               mat: "Mat"
             ]
           }
-          class="block"
+          class="flex items-center justify-between gap-3"
         >
-          <span class="mb-1 block text-xs text-ink-soft">{label}</span>
+          <span class="text-ink-soft">{label}</span>
           <select
             name={"print[#{field}]"}
-            class="rounded-full border border-line bg-white py-2 pr-9 pl-4 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+            class="w-48 rounded-full border border-line bg-white py-2 pr-9 pl-4 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
           >
-            {Phoenix.HTML.Form.options_for_select(Print.options(field), Map.fetch!(@print, field))}
+            {Phoenix.HTML.Form.options_for_select(
+              options(field, @print, @item),
+              Map.fetch!(@print, field)
+            )}
           </select>
         </label>
-        <label class="block">
-          <span class="mb-1 block text-xs text-ink-soft">
-            {if @item, do: "Copies", else: "Copies of each"}
-          </span>
+        <label class="flex items-center justify-between gap-3">
+          <span class="text-ink-soft">{if @item, do: "Copies", else: "Copies of each"}</span>
           <input
             type="number"
             name="print[copies]"
@@ -144,11 +169,75 @@ defmodule OrchestratorWeb.CollectionTools do
             min="1"
             max="999"
             phx-debounce="400"
-            class="w-24 rounded-full border border-line bg-white px-4 py-2 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+            class="w-48 rounded-full border border-line bg-white px-4 py-2 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
           />
         </label>
-      </div>
-    </form>
+      </form>
+      <button
+        :if={@item && @item.print}
+        type="button"
+        phx-click="print_like_rest"
+        class="mt-5 w-full rounded-full border border-line px-4 py-2.5 hover:bg-kitty-soft"
+      >
+        Same as the rest
+      </button>
+    </aside>
+    """
+  end
+
+  # Sizes the file can't carry aren't offered for it.
+  defp options(:size, print, %{photo: %{original: %Original{} = original}}) do
+    for {label, size} <- Print.options(:size) do
+      low? = Print.quality(%{print | size: size}, original) == :low
+      [key: if(low?, do: label <> " (too large)", else: label), value: size, disabled: low?]
+    end
+  end
+
+  defp options(field, _print, _item), do: Print.options(field)
+
+  attr :print, :map, required: true
+  attr :original, :map, required: true
+
+  defp original_details(%{original: nil} = assigns) do
+    ~H"""
+    <p class="mt-3 rounded-2xl bg-purin-soft px-4 py-3">
+      Fineshyt hasn't seen this photo's original, so it can't tell how large it can be printed.
+      Plug in its drive, or use <b>Find originals</b> under Export.
+    </p>
+    """
+  end
+
+  defp original_details(assigns) do
+    largest = Print.largest(assigns.print, assigns.original)
+    assigns = assign(assigns, largest: largest)
+
+    ~H"""
+    <div class="mt-3 rounded-2xl bg-cinna-soft px-4 py-3">
+      <p class="font-semibold">
+        <.quality print={@print} original={@original} />
+      </p>
+      <p class="mt-1 text-xs text-ink-soft">
+        {Print.ppi(@print, @original)} pixels per inch from {Original.describe(@original)}
+      </p>
+      <p class="mt-2 text-xs">
+        {if @largest,
+          do: "Prints well up to #{Print.size_name(@largest)}.",
+          else: "Too small to print well at any size."}
+        <span :if={!Original.lossless?(@original)}>
+          A {Original.format_name(@original)} can be good, not best. For that, use the RAW or a TIFF.
+        </span>
+        <span :if={@original.format == "raw"}>Develop it to a TIFF before sending it to print.</span>
+      </p>
+      <button
+        :if={@largest && Print.quality(@print, @original) in [:fair, :low]}
+        type="button"
+        phx-click="print"
+        phx-value-size={@largest}
+        class="mt-3 rounded-full bg-kitty px-4 py-2 text-xs font-semibold"
+      >
+        Use {Print.size_name(@largest)}
+      </button>
+    </div>
     """
   end
 

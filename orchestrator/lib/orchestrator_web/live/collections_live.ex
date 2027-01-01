@@ -5,14 +5,15 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   import OrchestratorWeb.CollectionTools
 
-  alias Orchestrator.Collections
+  alias Orchestrator.{Collections, Photos}
   alias Orchestrator.Collections.{Print, Type}
+  alias Orchestrator.Photos.Original
   alias OrchestratorWeb.ExportPanel
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     if connected?(socket), do: ExportPanel.subscribe()
-    {:ok, assign(socket, error: nil, editing: false, picked: nil)}
+    {:ok, assign(socket, error: nil, editing: false, picked: nil, tried: MapSet.new())}
   end
 
   @impl Phoenix.LiveView
@@ -117,6 +118,9 @@ defmodule OrchestratorWeb.CollectionsLive do
     end
   end
 
+  def handle_event("print", %{"size" => size}, socket),
+    do: handle_event("print", %{"print" => %{"size" => size}}, socket)
+
   def handle_event("print_like_rest", _params, socket) do
     if item = find(socket, socket.assigns.picked), do: Collections.clear_print(item)
     {:noreply, load_items(socket)}
@@ -147,7 +151,47 @@ defmodule OrchestratorWeb.CollectionsLive do
     do: {:noreply, assign(socket, :collection, collection)}
 
   def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
-  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
+
+  def handle_info(message, socket) do
+    socket = ExportPanel.handle_message(message, socket)
+    found? = match?({:originals_finder, %{state: :done}}, message)
+    {:noreply, if(found? && socket.assigns.collection, do: load_items(socket), else: socket)}
+  end
+
+  @impl Phoenix.LiveView
+  def handle_async(:read_originals, {:ok, read}, socket) when read > 0,
+    do: {:noreply, load_items(socket)}
+
+  def handle_async(:read_originals, _, socket), do: {:noreply, socket}
+
+  # Photos imported before this was collected, with the drive plugged in.
+  defp read_originals(socket) do
+    missing =
+      for %{photo: %{original: nil, source_path: path} = photo} <- socket.assigns.items,
+          path not in [nil, ""],
+          photo.id not in socket.assigns.tried,
+          do: {photo.id, path}
+
+    if missing == [] or not connected?(socket) do
+      socket
+    else
+      socket
+      |> update(:tried, &MapSet.union(&1, MapSet.new(missing, fn {id, _} -> id end)))
+      |> start_async(:read_originals, fn ->
+        missing
+        |> Task.async_stream(
+          fn {id, path} ->
+            original = File.regular?(path) && Original.read(path)
+            if original, do: Photos.set_original(id, original)
+            !!original
+          end,
+          max_concurrency: 4,
+          timeout: :infinity
+        )
+        |> Enum.count(&(&1 == {:ok, true}))
+      end)
+    end
+  end
 
   defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
 
@@ -162,7 +206,8 @@ defmodule OrchestratorWeb.CollectionsLive do
         do: for(item <- items, Collections.landscape?(item), into: MapSet.new(), do: item.id),
         else: MapSet.new()
 
-    assign(socket, type: type, items: items, wide: wide)
+    socket = assign(socket, type: type, items: items, wide: wide)
+    if Type.tool?(type, :frame), do: read_originals(socket), else: socket
   end
 
   defp message(%{errors: [{_, {message, _}} | _]}), do: message
@@ -407,12 +452,8 @@ defmodule OrchestratorWeb.CollectionsLive do
     |> Enum.join(", ")
   end
 
-  defp copies(%{items: items, collection: collection}) do
-    case items |> Enum.map(&Collections.print(collection, &1).copies) |> Enum.sum() do
-      1 -> "1 print"
-      n -> "#{n} prints"
-    end
-  end
+  defp copies(%{items: items, collection: collection}),
+    do: items |> Enum.map(&Collections.print(collection, &1).copies) |> Enum.sum() |> prints()
 
   defp framed_photos(assigns) do
     prints =
@@ -421,38 +462,102 @@ defmodule OrchestratorWeb.CollectionsLive do
       end)
 
     item = Enum.find(assigns.items, &(&1.id == assigns.picked))
-    assigns = assign(assigns, prints: prints, scale: scale(Map.values(prints)) * 1.0, item: item)
+    numbered = Enum.with_index(assigns.items, 1)
+
+    # By size, as they're ordered and cut. On a wall their order matters more.
+    groups =
+      if :arrange in assigns.type.tools do
+        [{nil, numbered}]
+      else
+        numbered
+        |> Enum.group_by(fn {item, _} -> elem(prints[item.id], 0).size end)
+        |> Enum.sort_by(fn {_, [{item, _} | _]} -> -Print.area(elem(prints[item.id], 0)) end)
+      end
+
+    too_large =
+      Enum.count(assigns.items, fn item ->
+        Print.quality(elem(prints[item.id], 0), item.photo.original) == :low
+      end)
+
+    assigns =
+      assign(assigns,
+        prints: prints,
+        scale: scale(Map.values(prints)) * 1.0,
+        item: item,
+        groups: groups,
+        too_large: too_large
+      )
 
     ~H"""
-    <.print_form print={Collections.print(@collection, @item)} item={@item} />
-    <div class="flex flex-wrap items-center justify-center gap-x-10 gap-y-12 rounded-3xl bg-[#ece7e2] p-8 md:p-12">
-      <figure
-        :for={{item, n} <- Enum.with_index(@items, 1)}
-        id={"photo-#{item.photo.id}"}
-        class={if :caption in @type.tools, do: "w-80", else: "min-w-44 max-w-full"}
-      >
-        <% {print, landscape} = @prints[item.id] %>
-        <button
-          type="button"
-          phx-click="pick"
-          phx-value-id={item.id}
-          aria-pressed={to_string(@picked == item.id)}
-          title="Change just this one"
-          class={[
-            "mx-auto block cursor-pointer rounded-sm outline-offset-8",
-            @picked == item.id && "outline-3 outline-kitty"
-          ]}
-        >
-          <.framed photo={item.photo} print={print} landscape={landscape} scale={@scale} />
-        </button>
-        <figcaption class="mt-4 text-center font-sans text-xs text-ink-soft">
-          {Print.size_name(print.size)}<span :if={print.copies > 1}> × {print.copies} copies</span>
-        </figcaption>
-        <.controls item={item} type={@type} first={n == 1} last={n == length(@items)} />
-      </figure>
+    <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_21rem]">
+      <div class="min-w-0 space-y-6 max-lg:order-last">
+        <p :if={@too_large > 0} class="rounded-2xl bg-purin-soft px-5 py-4 font-sans text-sm">
+          <b>{photos(@too_large)} won't look good this large.</b>
+          Click {if @too_large == 1, do: "it", else: "them"} to see what size suits.
+        </p>
+        <section :for={{size, items} <- @groups} class="rounded-3xl bg-[#ece7e2] p-6 md:p-8">
+          <h2 :if={size} class="mb-6 font-sans text-sm">
+            <b class="text-base">{Print.size_name(size)}</b>
+            <span class="ml-2 text-ink-soft">{count_prints(items, @prints)}</span>
+          </h2>
+          <div class="flex flex-wrap items-end justify-center gap-x-8 gap-y-10 sm:justify-start">
+            <figure
+              :for={{item, n} <- items}
+              id={"photo-#{item.photo.id}"}
+              class={if :caption in @type.tools, do: "w-80 max-w-full", else: "min-w-44 max-w-full"}
+            >
+              <% {print, landscape} = @prints[item.id] %>
+              <button
+                type="button"
+                phx-click="pick"
+                phx-value-id={item.id}
+                aria-pressed={to_string(@picked == item.id)}
+                aria-label={"Settings for #{item.photo.subject || "this photo"}"}
+                class={[
+                  "mx-auto block cursor-pointer rounded-sm outline-offset-6 transition hover:outline-3 hover:outline-kitty/60",
+                  @picked == item.id && "outline-3 outline-kitty"
+                ]}
+              >
+                <.framed photo={item.photo} print={print} landscape={landscape} scale={@scale} />
+              </button>
+              <figcaption class="mt-4 text-center font-sans text-xs">
+                <.quality print={print} original={item.photo.original} />
+                <span class="mt-1 block text-ink-soft">{look(print, size)}</span>
+              </figcaption>
+              <.controls item={item} type={@type} first={n == 1} last={n == length(@items)} />
+            </figure>
+          </div>
+        </section>
+        <p class="font-sans text-sm text-ink-soft">Sizes are to scale with each other.</p>
+      </div>
+      <.print_form print={Collections.print(@collection, @item)} item={@item} count={length(@items)} />
     </div>
-    <p class="mt-3 font-sans text-sm text-ink-soft">Sizes are to scale with each other.</p>
     """
+  end
+
+  defp count_prints(items, prints),
+    do:
+      items
+      |> Enum.map(fn {item, _} -> elem(prints[item.id], 0).copies end)
+      |> Enum.sum()
+      |> prints()
+
+  defp prints(1), do: "1 print"
+  defp prints(n), do: "#{n} prints"
+
+  # What isn't in the group's heading already.
+  defp look(print, heading) do
+    frame =
+      if print.frame == :none, do: "No frame", else: "#{Print.label(:frame, print.frame)} frame"
+
+    [
+      !heading && Print.size_name(print.size),
+      Print.label(:paper, print.paper),
+      frame,
+      print.copies > 1 && "#{print.copies} copies"
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join(" · ")
   end
 
   defp plain_photos(assigns) do
