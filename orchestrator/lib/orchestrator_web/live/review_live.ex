@@ -1,690 +1,719 @@
 defmodule OrchestratorWeb.ReviewLive do
   @moduledoc """
-  Loupe view — single image, keyboard-driven, photographer-style culling
-  and rating workflow at `/review`.
+  One photo at a time at `/review`: give it stars, reject it, move on.
 
-  Modeled on Adobe Lightroom's loupe view: one image fills the screen,
-  keys decide its fate, the cursor advances. Two distinct passes are
-  expressed as URL-controllable modes:
+  Two modes, picked with `?mode=`:
 
-    * `:cull` — only photos with no rating yet, oldest first. Pass 1.
-    * `:rate` — rated photos sorted by rating ascending so borderline
-      1★/2★ shots get re-examined first. Pass 2.
+    * `:cull`, shown as "New photos": photos with no rating yet.
+    * `:rate`, shown as "Second look": rated photos, lowest rating first.
 
-  ## State
+  The queue is a list of photo ids, as it can hold the whole library. Only the
+  photo on screen and the one after it are loaded. An `:index` just past the end
+  of the queue is the closing page, where `:photo` is `nil`.
 
-    * `:queue` — list of `%Photo{}` loaded once on mount via
-      `Photos.list_cull_queue/1` or `Photos.list_rate_queue/1`.
-    * `:index` — 0-based pointer into the queue.
-    * `:mode` — `:cull` | `:rate`.
-    * `:projects` — string list for the project chip selector.
-    * `:project_input` — buffered text for the new-project input.
-    * `:cull_count`, `:rated_count` — header badges.
-    * `:tag_profile` — affinity map from `Photos.tag_affinity_profile/0`.
-    * `:show_help` — boolean toggling the help overlay.
-    * `:flash_msg` — transient string ("★ 5", "rejected", ...).
+  Rating leaves the photo on screen, and in the queue, unless "Go to next after
+  rating" is on. Rejecting takes it out of the queue.
 
-  Each decision patches that photo's row in the queue in place so the UI
-  stays consistent if the user navigates back. Rejection is the exception:
-  the rejected entry is *removed* from the queue so the cursor lands on
-  the next photo without an extra keystroke. When the queue empties an
-  "all done" state is shown.
-
-  ## Keyboard
-
-  See the help overlay (toggle with `?`) for the full list. Most-used:
-  `←/→` navigate, `1`–`5` rate-and-advance, `p` pick (★5), `x` reject,
-  `u`/`0` clear rating, `space` advance.
+  Shortcuts come from the `.ReviewKeys` hook, not `phx-window-keydown`, which
+  also fires for letters typed in a text field. The list is in `shortcuts/0`.
   """
 
   use OrchestratorWeb, :live_view
 
   alias Orchestrator.Photos
+  alias OrchestratorWeb.CollectDialog
 
-  @doc """
-  LiveView mount. Reads `mode` from URL params, loads the matching queue,
-  primes the side panel data (projects, counts, tag profile) and resets
-  the cursor.
-
-  ## Parameters
-
-    * `params` — URL params; `"mode"` may be `"cull"` (default) or `"rate"`.
-    * `_session` — unused.
-    * `socket` — the LiveView socket.
-
-  ## Returns
-
-    * `{:ok, socket}` with all assigns populated.
-  """
   @impl Phoenix.LiveView
   def mount(params, _session, socket) do
-    mode = parse_mode(params["mode"])
-
-    {queue, projects} = {load_queue(mode), Photos.list_projects()}
-
-    socket =
-      socket
-      |> assign(:mode, mode)
-      |> assign(:queue, queue)
-      |> assign(:index, 0)
-      |> assign(:project_input, "")
-      |> assign(:projects, projects)
-      |> assign(:show_help, false)
-      |> assign(:cull_count, Photos.count_pending_cull())
-      |> assign(:rated_count, Photos.count_rated())
-      |> assign(:tag_profile, Photos.tag_affinity_profile())
-      |> assign(:flash_msg, nil)
-
-    {:ok, socket}
+    {:ok,
+     socket
+     |> assign(
+       page_title: "Review",
+       projects: Photos.list_projects(),
+       project_input: "",
+       advance?: false,
+       show_help: false,
+       # Ids in the "Add to collection" window, or nil when it's closed.
+       collecting: nil,
+       # What can be undone, latest first.
+       undo: []
+     )
+     |> load_queue(parse_mode(params["mode"]))
+     |> go_to(0)}
   end
 
   defp parse_mode("rate"), do: :rate
   defp parse_mode(_), do: :cull
 
-  defp load_queue(:cull), do: Photos.list_cull_queue()
-  defp load_queue(:rate), do: Photos.list_rate_queue()
+  defp load_queue(socket, mode) do
+    queue = if mode == :rate, do: Photos.rate_queue_ids(), else: Photos.cull_queue_ids()
+    socket |> assign(mode: mode, queue: queue) |> count()
+  end
 
-  defp current(%{queue: queue, index: index}), do: Enum.at(queue, index)
+  defp count(socket),
+    do: assign(socket, cull_count: Photos.count_pending_cull(), rated_count: Photos.count_rated())
 
-  # ── keyboard ──────────────────────────────────────────────────────────────
+  defp go_to(socket, index) do
+    queue = socket.assigns.queue
+    index = index |> max(0) |> min(length(queue))
+    ids = Enum.slice(queue, index, 2)
+    photos = Photos.list_by_ids_ordered(ids)
 
-  @doc """
-  Dispatch every event raised by the loupe view.
+    if length(photos) == length(ids) do
+      assign(socket,
+        index: index,
+        photo: Enum.at(photos, 0),
+        next: Enum.at(photos, 1),
+        notice: nil
+      )
+    else
+      # Deleted since the queue was made, for example in another window.
+      gone = ids -- Enum.map(photos, & &1.id)
+      socket |> assign(:queue, queue -- gone) |> go_to(index)
+    end
+  end
 
-  Bound through `phx-window-keydown="key"` (the `"key"` event), `phx-click`
-  on the side panel and overlay buttons, and `phx-submit` on the
-  new-project form.
+  # ── events ────────────────────────────────────────────────────────────────
 
-  ## Events
-
-    * `"key"` — keyboard input. Recognized:
-      `ArrowLeft` / `ArrowRight` / `Space` (navigate),
-      `1`–`5` (rate in place),
-      `p` / `P` (pick: rate ★5 in place),
-      `u` / `U` / `0` (clear rating),
-      `x` / `X` (soft-reject and remove from queue — advances cursor),
-      `?` (toggle help),
-      `Escape` (close help). Unrecognized keys are ignored.
-
-    * `"nav"` — `%{"dir" => "next" | "prev"}`. Click zones on left/right
-      of the image.
-
-    * `"rate"` — `%{"value" => "1".."5"}`. Star strip click; rates in
-      place without advancing so the highlight is visible. Empty values
-      are ignored (defensive — see `parse_rating/1`).
-
-    * `"reject"` — bottom-bar reject button (mirror of `x`).
-
-    * `"unrate"` — bottom-bar clear button.
-
-    * `"toggle_help"` / `"set_mode"` — header buttons.
-      `"set_mode"` reloads the queue for the new mode and resets index to 0.
-
-    * `"project_input"` — change event on the new-project input field.
-
-    * `"set_project"` — `%{"name" => name}`. Project chip click; assigns
-      that name to the current photo and refreshes the project list.
-
-    * `"clear_project"` — bottom-bar clear-project button.
-
-    * `"save_project_input"` — form submit; equivalent to `set_project`
-      with the buffered input value.
-
-  ## Returns
-
-    * `{:noreply, socket}` — every clause; the view never replies.
-  """
+  # The open window has the keyboard.
   @impl Phoenix.LiveView
+  def handle_event("key", _params, %{assigns: %{collecting: [_ | _]}} = socket),
+    do: {:noreply, socket}
+
+  def handle_event("key", %{"key" => key}, %{assigns: %{show_help: true}} = socket),
+    do: {:noreply, assign(socket, :show_help, key not in ["?", "Escape"])}
+
   def handle_event("key", %{"key" => key}, socket) do
-    case key do
-      "ArrowRight" ->
-        {:noreply, advance(socket, +1)}
+    socket =
+      case key do
+        k when k in ["ArrowRight", " "] -> move(socket, 1)
+        "ArrowLeft" -> move(socket, -1)
+        k when k in ~w(1 2 3 4 5) -> rate(socket, String.to_integer(k))
+        k when k in ~w(p P) -> rate(socket, 5)
+        k when k in ~w(u U 0) -> rate(socket, nil)
+        k when k in ~w(x X) -> reject(socket)
+        k when k in ~w(z Z) -> undo(socket)
+        "?" -> assign(socket, :show_help, true)
+        _ -> socket
+      end
 
-      "ArrowLeft" ->
-        {:noreply, advance(socket, -1)}
-
-      " " ->
-        {:noreply, advance(socket, +1)}
-
-      k when k in ~w(x X) ->
-        {:noreply, reject_current(socket)}
-
-      k when k in ~w(p P) ->
-        {:noreply, rate_current(socket, 5)}
-
-      k when k in ~w(u U 0) ->
-        {:noreply, unrate_current(socket)}
-
-      k when k in ~w(1 2 3 4 5) ->
-        {:noreply, rate_current(socket, String.to_integer(k))}
-
-      "?" ->
-        {:noreply, assign(socket, :show_help, !socket.assigns.show_help)}
-
-      "Escape" ->
-        {:noreply, assign(socket, :show_help, false)}
-
-      _ ->
-        {:noreply, socket}
-    end
+    {:noreply, socket}
   end
 
-  def handle_event("nav", %{"dir" => "next"}, socket), do: {:noreply, advance(socket, +1)}
-  def handle_event("nav", %{"dir" => "prev"}, socket), do: {:noreply, advance(socket, -1)}
+  def handle_event("nav", %{"dir" => "next"}, socket), do: {:noreply, move(socket, 1)}
+  def handle_event("nav", %{"dir" => "prev"}, socket), do: {:noreply, move(socket, -1)}
 
-  def handle_event("rate", %{"value" => v}, socket) do
-    case parse_rating(v) do
-      nil -> {:noreply, socket}
-      n -> {:noreply, rate_current(socket, n)}
-    end
-  end
+  def handle_event("rate", %{"value" => stars}, socket) when stars in ~w(1 2 3 4 5),
+    do: {:noreply, rate(socket, String.to_integer(stars))}
 
-  def handle_event("reject", _, socket), do: {:noreply, reject_current(socket)}
-  def handle_event("unrate", _, socket), do: {:noreply, unrate_current(socket)}
+  def handle_event("unrate", _, socket), do: {:noreply, rate(socket, nil)}
+  def handle_event("reject", _, socket), do: {:noreply, reject(socket)}
+  def handle_event("undo", _, socket), do: {:noreply, undo(socket)}
+
+  def handle_event("toggle_advance", _, socket),
+    do: {:noreply, update(socket, :advance?, &(!&1))}
 
   def handle_event("toggle_help", _, socket),
-    do: {:noreply, assign(socket, :show_help, !socket.assigns.show_help)}
+    do: {:noreply, update(socket, :show_help, &(!&1))}
 
-  def handle_event("set_mode", %{"mode" => m}, socket) do
-    mode = parse_mode(m)
+  def handle_event("set_mode", %{"mode" => mode}, socket),
+    do: {:noreply, socket |> load_queue(parse_mode(mode)) |> go_to(0)}
 
+  def handle_event("collect", _, %{assigns: %{photo: %{id: id}}} = socket),
+    do: {:noreply, assign(socket, :collecting, [id])}
+
+  # Kept so that clearing it after saving empties the field.
+  def handle_event("project_input", %{"name" => name}, socket),
+    do: {:noreply, assign(socket, :project_input, name)}
+
+  def handle_event("save_project", %{"name" => name}, socket) do
+    case String.trim(name) do
+      "" -> {:noreply, socket}
+      name -> {:noreply, set_project(socket, name, "Now in #{name}")}
+    end
+  end
+
+  def handle_event("set_project", %{"name" => name}, socket),
+    do: {:noreply, set_project(socket, name, "Now in #{name}")}
+
+  def handle_event("clear_project", _, socket),
+    do: {:noreply, set_project(socket, "", "Taken out of its project")}
+
+  @impl Phoenix.LiveView
+  def handle_info(:collected, socket), do: {:noreply, socket}
+
+  def handle_info({:collected_in, collection}, socket) do
     {:noreply,
-     socket
-     |> assign(:mode, mode)
-     |> assign(:queue, load_queue(mode))
-     |> assign(:index, 0)
-     |> assign(:flash_msg, nil)}
+     assign(socket, collecting: nil, notice: "Added to your new collection #{collection.name}")}
   end
 
-  def handle_event("project_input", %{"value" => v}, socket) do
-    {:noreply, assign(socket, :project_input, v)}
-  end
+  def handle_info(:close_collect, socket), do: {:noreply, assign(socket, :collecting, nil)}
 
-  def handle_event("set_project", %{"name" => name}, socket) do
-    case current(socket.assigns) do
-      nil ->
-        {:noreply, socket}
+  # ── decisions ─────────────────────────────────────────────────────────────
 
-      photo ->
-        case Photos.set_project(photo.id, name) do
-          {:ok, updated} ->
-            {:noreply,
-             socket
-             |> patch_current(updated)
-             |> assign(:project_input, "")
-             |> assign(:projects, Photos.list_projects())
-             |> flash_for("→ #{name}")}
+  defp move(socket, step), do: go_to(socket, socket.assigns.index + step)
 
-          _ ->
-            {:noreply, socket}
-        end
-    end
-  end
+  defp rate(%{assigns: %{photo: nil}} = socket, _stars), do: socket
 
-  def handle_event("clear_project", _, socket) do
-    case current(socket.assigns) do
-      nil ->
-        {:noreply, socket}
-
-      photo ->
-        {:ok, updated} = Photos.set_project(photo.id, "")
-        {:noreply, socket |> patch_current(updated) |> flash_for("project cleared")}
-    end
-  end
-
-  def handle_event("save_project_input", _, socket) do
-    name = String.trim(socket.assigns.project_input)
-
-    if name == "",
-      do: {:noreply, socket},
-      else: handle_event("set_project", %{"name" => name}, socket)
-  end
-
-  # ── decision helpers ──────────────────────────────────────────────────────
-
-  defp parse_rating(v) when is_integer(v) and v in 1..5, do: v
-
-  defp parse_rating(v) when is_binary(v) do
-    case Integer.parse(v) do
-      {n, ""} when n in 1..5 -> n
-      _ -> nil
-    end
-  end
-
-  defp parse_rating(_), do: nil
-
-  defp rate_current(socket, value) do
-    case current(socket.assigns) do
-      nil ->
+  defp rate(%{assigns: %{photo: photo, advance?: advance?}} = socket, stars) do
+    socket =
+      if stars == photo.user_rating do
         socket
+      else
+        {:ok, updated} = save_rating(photo.id, stars)
+        socket |> remember({:rating, photo.user_rating}) |> assign(:photo, updated) |> count()
+      end
 
-      photo ->
-        case Photos.rate_photo(photo.id, value) do
-          {:ok, updated} ->
-            trigger_preference_retrain()
-            socket |> patch_current(updated) |> flash_for("★ #{value}")
-
-          _ ->
-            socket
-        end
+    cond do
+      stars == nil -> assign(socket, :notice, "Stars cleared")
+      advance? -> socket |> move(1) |> assign(:notice, "Last photo: #{stars(stars)}")
+      true -> assign(socket, :notice, stars(stars))
     end
   end
 
-  # Debounced retrain — Oban unique job collapses a burst of ratings into
-  # a single PreferenceTrainWorker run within any 5-minute window.
-  defp trigger_preference_retrain do
-    Orchestrator.Workers.PreferenceTrainWorker.new(%{trigger: "rating_change"})
-    |> Oban.insert()
-  end
+  defp save_rating(id, stars) do
+    with {:ok, photo} <- Photos.override_curation(id, %{user_rating: stars}) do
+      # A unique job, so a burst of ratings retrains once.
+      if stars do
+        %{trigger: "rating_change"}
+        |> Orchestrator.Workers.PreferenceTrainWorker.new()
+        |> Oban.insert()
+      end
 
-  defp unrate_current(socket) do
-    case current(socket.assigns) do
-      nil ->
-        socket
-
-      photo ->
-        case Photos.override_curation(photo.id, %{user_rating: nil}) do
-          {:ok, updated} -> socket |> patch_current(updated) |> flash_for("rating cleared")
-          _ -> socket
-        end
+      {:ok, photo}
     end
   end
 
-  defp reject_current(socket) do
-    case current(socket.assigns) do
-      nil ->
-        socket
+  defp reject(%{assigns: %{photo: nil}} = socket), do: socket
 
-      photo ->
-        {:ok, _} = Photos.reject_photo(photo.id)
-        # Remove from queue at current index. After removal, the same index
-        # already points at what was the next photo, so no advance() is needed.
-        # Clamp to last item if we just removed the tail.
-        new_queue = List.delete_at(socket.assigns.queue, socket.assigns.index)
-        new_index = min(socket.assigns.index, max(length(new_queue) - 1, 0))
-
-        socket
-        |> assign(:queue, new_queue)
-        |> assign(:index, new_index)
-        |> assign(:cull_count, Photos.count_pending_cull())
-        |> flash_for("rejected")
-    end
-  end
-
-  defp patch_current(socket, updated_photo) do
-    queue = List.replace_at(socket.assigns.queue, socket.assigns.index, updated_photo)
+  defp reject(%{assigns: %{photo: photo, queue: queue, index: index}} = socket) do
+    {:ok, _} = Photos.reject_photo(photo.id)
 
     socket
-    |> assign(:queue, queue)
-    |> assign(:cull_count, Photos.count_pending_cull())
-    |> assign(:rated_count, Photos.count_rated())
+    |> remember(:reject)
+    |> assign(:queue, List.delete_at(queue, index))
+    |> count()
+    |> go_to(index)
+    |> assign(:notice, "Last photo: rejected")
   end
 
-  defp advance(socket, delta) do
-    len = length(socket.assigns.queue)
+  defp remember(%{assigns: %{photo: photo, mode: mode, index: index}} = socket, change) do
+    entry = %{id: photo.id, change: change, mode: mode, index: index}
+    update(socket, :undo, &[entry | &1])
+  end
 
-    if len == 0 do
-      assign(socket, :index, 0)
-    else
-      next = socket.assigns.index + delta
-      next = next |> max(0) |> min(len - 1)
-      assign(socket, :index, next)
+  defp undo(%{assigns: %{undo: []}} = socket), do: socket
+
+  defp undo(%{assigns: %{undo: [last | rest]}} = socket) do
+    result =
+      case last.change do
+        :reject -> Photos.restore_photo(last.id)
+        {:rating, stars} -> save_rating(last.id, stars)
+      end
+
+    case result do
+      {:ok, _} ->
+        socket |> assign(:undo, rest) |> return_to(last) |> assign(:notice, "Undone")
+
+      {:error, _} ->
+        # Nor can anything done to it earlier be undone.
+        socket
+        |> assign(:undo, Enum.reject(rest, &(&1.id == last.id)))
+        |> assign(:notice, "That photo can't be brought back. Its file may be gone.")
     end
   end
 
-  defp flash_for(socket, msg), do: assign(socket, :flash_msg, msg)
+  defp return_to(socket, %{id: id, mode: mode, index: index}) do
+    socket = if mode == socket.assigns.mode, do: count(socket), else: load_queue(socket, mode)
+    queue = socket.assigns.queue
+    queue = if id in queue, do: queue, else: List.insert_at(queue, index, id)
+
+    socket |> assign(:queue, queue) |> go_to(Enum.find_index(queue, &(&1 == id)))
+  end
+
+  defp set_project(%{assigns: %{photo: nil}} = socket, _name, _notice), do: socket
+
+  defp set_project(socket, name, notice) do
+    {:ok, photo} = Photos.set_project(socket.assigns.photo.id, name)
+
+    assign(socket,
+      photo: photo,
+      project_input: "",
+      projects: Photos.list_projects(),
+      notice: notice
+    )
+  end
 
   # ── render ────────────────────────────────────────────────────────────────
 
-  @doc """
-  Render the loupe view template.
+  defp stars(1), do: "1 star"
+  defp stars(n), do: "#{n} stars"
 
-  Dark theme (`bg-[#0f0f0f] text-[#fcfbf9]`), three regions: header bar
-  with mode tabs and counts, the centerpiece image with click zones and
-  star strip, and the metadata side panel (subject / mood / lighting /
-  tags / project assignment). Help overlay is conditional on `@show_help`.
+  defp photos(1), do: "1 photo"
+  defp photos(n), do: "#{n} photos"
 
-  ## Parameters
+  defp scores(photo) do
+    for {label, score} <- [
+          {"Your taste", photo.preference_score},
+          {"Sharpness", photo.sharpness_score},
+          {"Exposure", photo.exposure_score}
+        ],
+        score,
+        do: {label, score}
+  end
 
-    * `assigns` — the LiveView assigns map.
+  defp shortcuts do
+    [
+      {"← →", "Previous and next photo"},
+      {"Space", "Next photo"},
+      {"1 – 5", "Give it stars"},
+      {"P", "Pick it (5 stars)"},
+      {"U or 0", "Clear its stars"},
+      {"X", "Reject it"},
+      {"Z", "Undo the last rating or reject"},
+      {"?", "Show or hide this list"},
+      {"Esc", "Close this list"}
+    ]
+  end
 
-  ## Returns
-
-    * `Phoenix.LiveView.Rendered.t()` — the HEEx template.
-  """
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
     <div
-      id="review-root"
-      class="min-h-screen bg-[#0f0f0f] text-[#fcfbf9] font-serif select-none"
-      phx-window-keydown="key"
+      id="review"
+      phx-hook=".ReviewKeys"
+      class="flex min-h-dvh flex-col bg-paper font-sans text-sm text-ink lg:h-dvh"
     >
-      <%!-- Top bar --%>
-      <header class="border-b border-gray-800 px-6 py-3 flex items-center gap-6">
-        <.link
-          navigate={~p"/gallery"}
-          class="font-sans text-[10px] uppercase tracking-widest text-gray-500 hover:text-gray-200 transition-colors"
-        >
-          ← Gallery
-        </.link>
-        <span class="font-sans text-[10px] uppercase tracking-widest text-gray-600">/</span>
-        <h1 class="font-sans text-[10px] uppercase tracking-[0.3em] text-gray-300">Review</h1>
+      <Layouts.site_header active={:review} flash={@flash} />
+      <h1 class="sr-only">Review</h1>
 
-        <div class="flex gap-1">
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3 md:px-6">
+        <div class="flex gap-1 rounded-full border border-line bg-white p-1">
           <button
+            :for={
+              {mode, name, count} <- [
+                {:cull, "New photos", @cull_count},
+                {:rate, "Second look", @rated_count}
+              ]
+            }
             phx-click="set_mode"
-            phx-value-mode="cull"
+            phx-value-mode={mode}
+            aria-pressed={to_string(@mode == mode)}
             class={[
-              "font-sans text-[10px] uppercase tracking-wider px-3 py-1 border transition-colors",
-              @mode == :cull && "border-[#fcfbf9] text-[#fcfbf9]",
-              @mode != :cull &&
-                "border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300"
+              "rounded-full px-4 py-1.5 transition-colors",
+              if(@mode == mode,
+                do: "bg-kitty font-semibold",
+                else: "text-ink-soft hover:bg-kitty-soft hover:text-ink"
+              )
             ]}
           >
-            Cull · {@cull_count}
-          </button>
-          <button
-            phx-click="set_mode"
-            phx-value-mode="rate"
-            class={[
-              "font-sans text-[10px] uppercase tracking-wider px-3 py-1 border transition-colors",
-              @mode == :rate && "border-[#fcfbf9] text-[#fcfbf9]",
-              @mode != :rate &&
-                "border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300"
-            ]}
-          >
-            Rate · {@rated_count}
+            {name} <span class="tabular-nums">{count}</span>
           </button>
         </div>
-
-        <div class="flex-1"></div>
-
-        <%= if @queue != [] do %>
-          <span class="font-mono text-[11px] text-gray-500 tabular-nums">
-            {@index + 1} / {length(@queue)}
-          </span>
-        <% end %>
-
-        <.link
-          navigate={~p"/report"}
-          class="font-sans text-[10px] uppercase tracking-widest text-gray-500 hover:text-gray-200 transition-colors"
+        <p class="min-w-0 flex-1 basis-64 text-ink-soft">
+          {if @mode == :cull,
+            do: "Photos without stars yet. Rate the ones you like, reject the ones you don't.",
+            else: "Photos you've rated, lowest first, in case you've changed your mind."}
+        </p>
+        <button
+          phx-click="toggle_advance"
+          role="switch"
+          aria-checked={to_string(@advance?)}
+          class="flex items-center gap-2"
         >
-          Report a problem
-        </.link>
+          <span class={[
+            "flex h-6 w-10 rounded-full border p-0.5 transition-colors",
+            if(@advance?,
+              do: "justify-end border-kitty bg-kitty",
+              else: "border-ink-soft/50 bg-white"
+            )
+          ]}>
+            <span class={["size-4.5 rounded-full", if(@advance?, do: "bg-white", else: "bg-ink-soft")]} />
+          </span>
+          Go to next after rating
+        </button>
         <button
           phx-click="toggle_help"
-          class="font-sans text-[10px] uppercase tracking-widest text-gray-500 hover:text-gray-200 transition-colors border border-gray-700 hover:border-gray-400 px-2 py-1"
+          class="rounded-full border border-line bg-white px-4 py-2 transition-colors hover:bg-kitty-soft"
         >
-          ?
+          Shortcuts
         </button>
-      </header>
+      </div>
 
-      <%= if @queue == [] do %>
-        <div class="flex flex-col items-center justify-center" style="height: calc(100vh - 60px);">
-          <p class="font-serif italic text-gray-500 text-2xl mb-2">
-            {if @mode == :cull, do: "Cull queue is empty.", else: "Nothing to rate yet."}
-          </p>
-          <p class="font-sans text-[11px] uppercase tracking-widest text-gray-700">
-            {if @mode == :cull,
-              do: "Beautiful. Switch to Rate mode or head back to the gallery.",
-              else: "Cull some photos first."}
-          </p>
-        </div>
-      <% else %>
-        <% photo = current(assigns) %>
+      <.finish :if={!@photo} {assigns} />
+      <div
+        :if={@photo}
+        class="grid min-h-0 flex-1 grid-cols-1 gap-4 px-4 pb-4 md:px-6 lg:grid-cols-[minmax(0,1fr)_20rem]"
+      >
+        <.stage {assigns} />
+        <.details photo={@photo} projects={@projects} project_input={@project_input} />
+      </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-[1fr_320px]" style="height: calc(100vh - 60px);">
-          <%!-- Image stage --%>
-          <div class="relative bg-[#0f0f0f] flex items-center justify-center overflow-hidden">
-            <%= if photo.url do %>
-              <img
-                src={photo.url}
-                alt={photo.subject || "photo"}
-                class="max-w-full max-h-full object-contain"
-                style="max-height: calc(100vh - 80px);"
-              />
-            <% else %>
-              <div class="text-gray-700 font-mono text-sm">no image</div>
-            <% end %>
+      <.help :if={@show_help} />
+      <.live_component
+        :if={@collecting}
+        module={CollectDialog}
+        id="collect-dialog"
+        photo_ids={@collecting}
+      />
 
-            <%!-- Floating filename + flash --%>
-            <div class="absolute top-4 left-4 right-4 flex items-start justify-between gap-4 pointer-events-none">
-              <p class="font-mono text-[10px] text-gray-600 truncate max-w-[60%]">
-                {Path.basename(photo.file_path || "")}
-              </p>
-              <%= if @flash_msg do %>
-                <p class="font-sans text-[11px] uppercase tracking-widest text-[#fcfbf9] bg-[#111111]/90 border border-gray-700 px-2 py-1">
-                  {@flash_msg}
-                </p>
-              <% end %>
-            </div>
+      <script :type={Phoenix.LiveView.ColocatedHook} name=".ReviewKeys">
+        export default {
+          mounted() {
+            this.onKey = e => {
+              const field = e.target.closest?.("input, textarea, select, [contenteditable]")
+              if (field) {
+                if (e.key === "Escape") field.blur()
+                return
+              }
+              if (e.metaKey || e.ctrlKey || e.altKey) return
+              // Space presses a button reached with Tab.
+              if (e.key === " " && e.target.closest?.("button, a")) return
+              // Holding a key down may flip through photos, but not reject them all.
+              if (e.repeat && !["ArrowLeft", "ArrowRight", " "].includes(e.key)) return
+              if (e.key === " ") e.preventDefault()
+              this.pushEvent("key", {key: e.key})
+            }
+            window.addEventListener("keydown", this.onKey)
 
-            <%!-- Click zones for prev/next --%>
-            <button
-              phx-click="nav"
-              phx-value-dir="prev"
-              class="absolute left-0 top-0 bottom-0 w-1/4 cursor-w-resize opacity-0 hover:opacity-100 transition-opacity flex items-center justify-start pl-4"
-              aria-label="previous"
-            >
-              <span class="font-sans text-3xl text-[#fcfbf9]/60">‹</span>
-            </button>
-            <button
-              phx-click="nav"
-              phx-value-dir="next"
-              class="absolute right-0 top-0 bottom-0 w-1/4 cursor-e-resize opacity-0 hover:opacity-100 transition-opacity flex items-center justify-end pr-4"
-              aria-label="next"
-            >
-              <span class="font-sans text-3xl text-[#fcfbf9]/60">›</span>
-            </button>
+            // A clicked button keeps the focus, and Space would press it again.
+            // Clicks made with the keyboard have no detail.
+            this.el.addEventListener("click", e => {
+              if (e.detail > 0) e.target.closest("button")?.blur()
+            })
+            // Back to the shortcuts once a project's name is in.
+            this.el.addEventListener("submit", e => {
+              if (e.target.id === "project-form") document.activeElement?.blur()
+            })
+          },
+          destroyed() {
+            window.removeEventListener("keydown", this.onKey)
+          }
+        }
+      </script>
+    </div>
+    """
+  end
 
-            <%!-- Bottom action bar --%>
-            <div class="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-[#0f0f0f] via-[#0f0f0f]/80 to-transparent px-6 py-4 flex items-center justify-center gap-3">
-              <%!-- Star strip --%>
-              <div class="flex items-center gap-1 mr-4">
-                <%= for star <- 1..5 do %>
-                  <button
-                    phx-click="rate"
-                    phx-value-value={star}
-                    class={[
-                      "text-2xl leading-none transition-colors",
-                      photo.user_rating && photo.user_rating >= star && "text-[#fcfbf9]",
-                      !(photo.user_rating && photo.user_rating >= star) &&
-                        "text-gray-700 hover:text-gray-400"
-                    ]}
-                  >
-                    ★
-                  </button>
-                <% end %>
-                <%= if photo.user_rating do %>
-                  <button
-                    phx-click="unrate"
-                    title="clear rating"
-                    class="ml-2 font-sans text-[9px] uppercase tracking-widest text-gray-600 hover:text-gray-300 transition-colors"
-                  >
-                    clear
-                  </button>
-                <% end %>
-              </div>
-
-              <button
-                phx-click="reject"
-                class="font-sans text-[10px] uppercase tracking-widest text-red-400 border border-red-900 hover:border-red-500 hover:text-red-300 px-3 py-1.5 transition-colors"
-              >
-                × reject
-              </button>
-            </div>
-          </div>
-
-          <%!-- Side panel --%>
-          <aside class="border-l border-gray-800 bg-[#0c0c0c] overflow-y-auto">
-            <div class="p-6 space-y-6">
-              <%!-- Subject + critique --%>
-              <div>
-                <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-1">
-                  Subject
-                </p>
-                <p class="font-serif text-base text-[#fcfbf9] leading-snug">
-                  {photo.subject ||
-                    if(photo.curation_status == "pending", do: "describing…", else: "—")}
-                </p>
-              </div>
-
-              <%= if photo.artistic_mood do %>
-                <div>
-                  <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-1">
-                    Mood
-                  </p>
-                  <p class="font-serif italic text-sm text-gray-300">{photo.artistic_mood}</p>
-                </div>
-              <% end %>
-
-              <%= if photo.lighting_critique do %>
-                <div>
-                  <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-1">
-                    Light
-                  </p>
-                  <p class="font-serif italic text-sm text-gray-400 leading-snug">
-                    {photo.lighting_critique}
-                  </p>
-                </div>
-              <% end %>
-
-              <%= if photo.preference_score do %>
-                <div>
-                  <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-1">
-                    Preference
-                  </p>
-                  <p class="font-mono text-sm text-gray-300">
-                    {photo.preference_score}<span class="text-gray-700"> / 100</span>
-                  </p>
-                </div>
-              <% end %>
-
-              <%= if photo.suggested_tags && photo.suggested_tags != [] do %>
-                <div>
-                  <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-2">
-                    Tags
-                  </p>
-                  <div class="flex flex-wrap gap-1">
-                    <%= for tag <- photo.suggested_tags do %>
-                      <span class="font-sans text-[10px] uppercase tracking-wider text-gray-400 border border-gray-700 px-2 py-0.5">
-                        {String.downcase(tag)}
-                      </span>
-                    <% end %>
-                  </div>
-                </div>
-              <% end %>
-
-              <%!-- Project --%>
-              <div>
-                <p class="font-sans text-[9px] uppercase tracking-widest text-gray-600 mb-2">
-                  Project
-                </p>
-                <%= if photo.project && photo.project != "" do %>
-                  <div class="flex items-center gap-2 mb-2">
-                    <span class="font-mono text-[11px] text-[#fcfbf9] border border-gray-600 px-2 py-1">
-                      {photo.project}
-                    </span>
-                    <button
-                      phx-click="clear_project"
-                      class="font-sans text-[9px] uppercase tracking-widest text-gray-600 hover:text-red-400 transition-colors"
-                    >
-                      clear
-                    </button>
-                  </div>
-                <% end %>
-
-                <%= if @projects != [] do %>
-                  <div class="flex flex-wrap gap-1 mb-3">
-                    <%= for proj <- @projects do %>
-                      <button
-                        phx-click="set_project"
-                        phx-value-name={proj}
-                        class={[
-                          "font-mono text-[10px] px-2 py-0.5 border transition-colors",
-                          photo.project == proj && "border-[#fcfbf9] text-[#fcfbf9]",
-                          photo.project != proj &&
-                            "border-gray-700 text-gray-500 hover:border-gray-500 hover:text-gray-300"
-                        ]}
-                      >
-                        {proj}
-                      </button>
-                    <% end %>
-                  </div>
-                <% end %>
-
-                <form phx-submit="save_project_input" class="flex gap-1">
-                  <input
-                    type="text"
-                    name="value"
-                    value={@project_input}
-                    phx-change="project_input"
-                    phx-debounce="200"
-                    placeholder="new project…"
-                    class="flex-1 bg-transparent border border-gray-700 focus:border-gray-400 px-2 py-1 font-mono text-[11px] text-gray-300 placeholder-gray-700 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    class="font-sans text-[9px] uppercase tracking-widest text-gray-500 border border-gray-700 hover:border-gray-400 hover:text-gray-200 px-2 py-1 transition-colors"
-                  >
-                    set
-                  </button>
-                </form>
-              </div>
-            </div>
-          </aside>
-        </div>
-      <% end %>
-
-      <%!-- Help overlay --%>
-      <%= if @show_help do %>
+  # Neutral gray on purpose: color next to a photo changes how it looks.
+  defp stage(assigns) do
+    ~H"""
+    <section
+      aria-label="Photo"
+      class="flex h-[75dvh] min-h-0 flex-col overflow-hidden rounded-3xl bg-neutral-900 text-neutral-200 lg:h-auto"
+    >
+      <div class="flex items-center gap-4 px-5 py-3 text-xs text-neutral-400">
+        <p class="min-w-0 flex-1 truncate">{Path.basename(@photo.file_path || "")}</p>
+        <p role="status" class="truncate text-sm text-white">{@notice}</p>
+        <p class="flex-1 shrink-0 text-right tabular-nums">
+          {@index + 1} of {length(@queue)} · {if @mode == :cull,
+            do: @cull_count,
+            else: length(@queue) - @index - 1} left
+        </p>
+      </div>
+      <div
+        role="progressbar"
+        aria-label="How far through these photos you are"
+        aria-valuemin="0"
+        aria-valuemax={length(@queue)}
+        aria-valuenow={@index + 1}
+        class="mx-5 h-1 shrink-0 overflow-hidden rounded-full bg-white/10"
+      >
         <div
-          phx-click="toggle_help"
-          class="fixed inset-0 bg-[#0f0f0f]/95 z-50 flex items-center justify-center"
+          class="h-full rounded-full bg-neutral-400"
+          style={"width: #{(@index + 1) / length(@queue) * 100}%"}
+        />
+      </div>
+
+      <div class="relative flex min-h-0 flex-1 p-4">
+        <%!-- The id swaps the whole element, so the last photo never lingers
+              on screen under this one's stars. --%>
+        <img
+          :if={@photo.url}
+          id={"review-photo-#{@photo.id}"}
+          src={@photo.url}
+          alt={@photo.subject || "Photo"}
+          class="m-auto max-h-full max-w-full object-contain"
+        />
+        <p :if={!@photo.url} class="m-auto">This photo's picture is missing.</p>
+        <img :if={@next && @next.url} id="review-next" src={@next.url} alt="" class="hidden" />
+
+        <%!-- The edges of the photo turn the page too. --%>
+        <button
+          :for={{dir, side, arrow} <- [{"prev", "left-0", "←"}, {"next", "right-0", "→"}]}
+          :if={dir == "next" or @index > 0}
+          phx-click="nav"
+          phx-value-dir={dir}
+          tabindex="-1"
+          aria-hidden="true"
+          class={[
+            "absolute inset-y-0 flex w-1/5 cursor-pointer items-center px-4 opacity-0 transition-opacity hover:opacity-100",
+            side,
+            dir == "next" && "justify-end"
+          ]}
         >
-          <div class="border border-gray-800 bg-[#0c0c0c] p-8 max-w-md font-mono text-[11px] text-gray-300">
-            <p class="font-sans text-[10px] uppercase tracking-widest text-gray-500 mb-4">Keyboard</p>
-            <table class="w-full">
-              <tbody class="space-y-1">
-                <tr>
-                  <td class="text-gray-500 pr-6">← →</td>
-                  <td>previous / next</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">space</td>
-                  <td>next</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">1–5</td>
-                  <td>rate</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">p</td>
-                  <td>pick (= ★★★★★)</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">u, 0</td>
-                  <td>clear rating</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">x</td>
-                  <td>reject (soft, reversible)</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">?</td>
-                  <td>show / hide this</td>
-                </tr>
-                <tr>
-                  <td class="text-gray-500 pr-6">esc</td>
-                  <td>close help</td>
-                </tr>
-              </tbody>
-            </table>
-            <p class="mt-6 text-[10px] text-gray-600 italic">click anywhere to close</p>
-          </div>
+          <span class="flex size-10 items-center justify-center rounded-full bg-black/60 text-lg text-white">
+            {arrow}
+          </span>
+        </button>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-center gap-2 px-4 pt-1 pb-4">
+        <button phx-click="nav" phx-value-dir="prev" disabled={@index == 0} class={stage_button()}>
+          ← Previous
+        </button>
+        <div role="group" aria-label="Stars" class="flex px-1">
+          <button
+            :for={star <- 1..5}
+            phx-click="rate"
+            phx-value-value={star}
+            aria-label={stars(star)}
+            aria-pressed={to_string(@photo.user_rating == star)}
+            class={[
+              "px-1 text-3xl leading-none transition-colors hover:text-purin",
+              if((@photo.user_rating || 0) >= star, do: "text-purin", else: "text-neutral-500")
+            ]}
+          >
+            ★
+          </button>
         </div>
-      <% end %>
+        <button phx-click="unrate" disabled={!@photo.user_rating} class={stage_button()}>
+          Clear
+        </button>
+        <button phx-click="reject" class={stage_button()}>Reject</button>
+        <button phx-click="undo" disabled={@undo == []} class={stage_button()}>Undo</button>
+        <button
+          phx-click="nav"
+          phx-value-dir="next"
+          class="shrink-0 rounded-full bg-kitty px-5 py-2 font-semibold text-ink transition hover:brightness-95"
+        >
+          Next →
+        </button>
+      </div>
+    </section>
+    """
+  end
+
+  defp stage_button do
+    "shrink-0 rounded-full bg-white/10 px-4 py-2 transition-colors hover:bg-white/20 disabled:opacity-40 disabled:hover:bg-white/10"
+  end
+
+  defp details(assigns) do
+    ~H"""
+    <aside
+      aria-label="About this photo"
+      class="flex min-h-0 flex-col overflow-hidden rounded-3xl border border-line bg-white"
+    >
+      <div class="min-h-0 flex-1 space-y-6 p-5 lg:overflow-y-auto">
+        <div>
+          <h2 class="break-words font-serif text-xl leading-snug font-bold">
+            {@photo.subject ||
+              if(@photo.curation_status == "pending", do: "Describing…", else: "No description yet")}
+          </h2>
+          <dl class="mt-3 space-y-2">
+            <div
+              :for={
+                {label, text} <- [{"Mood", @photo.artistic_mood}, {"Light", @photo.lighting_critique}]
+              }
+              :if={text}
+            >
+              <dt class="text-xs text-ink-soft">{label}</dt>
+              <dd class="break-words">{text}</dd>
+            </div>
+          </dl>
+          <ul
+            :if={@photo.suggested_tags not in [nil, []]}
+            aria-label="Tags"
+            class="mt-4 flex flex-wrap gap-1.5"
+          >
+            <li
+              :for={tag <- @photo.suggested_tags}
+              class="rounded-full bg-kitty-soft px-3 py-1 text-xs break-words"
+            >
+              {String.downcase(tag)}
+            </li>
+          </ul>
+        </div>
+
+        <dl :if={scores(@photo) != []} class="space-y-2">
+          <div :for={{label, score} <- scores(@photo)} class="flex items-center gap-3">
+            <dt class="w-20 shrink-0 text-ink-soft">{label}</dt>
+            <dd class="flex flex-1 items-center gap-3">
+              <span class="h-1.5 flex-1 overflow-hidden rounded-full bg-cinna-soft">
+                <span class="block h-full rounded-full bg-cinna" style={"width: #{score}%"} />
+              </span>
+              <span class="w-7 text-right tabular-nums">{score}</span>
+            </dd>
+          </div>
+        </dl>
+
+        <div>
+          <h3 class="mb-2 font-semibold">Project</h3>
+          <div :if={@projects != []} class="mb-3 flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+            <button
+              phx-click="clear_project"
+              aria-pressed={to_string(@photo.project in [nil, ""])}
+              class={project_chip(@photo.project in [nil, ""])}
+            >
+              None
+            </button>
+            <button
+              :for={project <- @projects}
+              phx-click="set_project"
+              phx-value-name={project}
+              aria-pressed={to_string(@photo.project == project)}
+              class={project_chip(@photo.project == project)}
+            >
+              {project}
+            </button>
+          </div>
+          <form
+            id="project-form"
+            phx-change="project_input"
+            phx-submit="save_project"
+            class="flex gap-2"
+          >
+            <input
+              id="project-name"
+              type="text"
+              name="name"
+              value={@project_input}
+              aria-label="New project's name"
+              placeholder="New project"
+              autocomplete="off"
+              phx-debounce="200"
+              class="min-w-0 flex-1 rounded-full border border-line bg-white px-4 py-2 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+            />
+            <button
+              type="submit"
+              class="shrink-0 rounded-full border border-line px-4 py-2 transition-colors hover:bg-kitty-soft"
+            >
+              Set
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <div class="border-t border-line p-4">
+        <button
+          phx-click="collect"
+          class="w-full rounded-full border border-line px-5 py-2.5 font-semibold transition-colors hover:bg-kitty-soft"
+        >
+          Add to collection
+        </button>
+      </div>
+    </aside>
+    """
+  end
+
+  defp project_chip(on?) do
+    [
+      "max-w-full truncate rounded-full border px-3 py-1 text-xs transition-colors",
+      if(on?,
+        do: "border-kitty bg-kitty-soft font-semibold",
+        else: "border-line text-ink-soft hover:border-kitty hover:text-ink"
+      )
+    ]
+  end
+
+  # Shown for an empty queue, and after the last photo of any other.
+  defp finish(assigns) do
+    {title, text} =
+      case assigns do
+        %{mode: :cull, cull_count: 0, rated_count: 0, undo: []} ->
+          {"No photos to review yet", "Import some, and they'll be waiting for you here."}
+
+        %{mode: :cull, cull_count: 0} ->
+          {"All caught up!", "Every photo has its stars or was rejected."}
+
+        %{mode: :cull, cull_count: n} ->
+          {"That was the last one", "#{photos(n)} still without stars."}
+
+        %{rated_count: 0} ->
+          {"Nothing to look at again yet", "Photos you give stars to will show up here."}
+
+        _ ->
+          {"That was the last one", "You've taken a second look at all your rated photos."}
+      end
+
+    assigns = assign(assigns, title: title, text: text)
+
+    ~H"""
+    <div class="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
+      <Layouts.bow class="mb-5 h-10 w-16" />
+      <h2 class="font-serif text-3xl font-black tracking-tight">{@title}</h2>
+      <p class="mt-2 text-base text-ink-soft">{@text}</p>
+      <p :if={@notice} role="status" class="mt-4">{@notice}</p>
+      <div class="mt-8 flex flex-wrap justify-center gap-3">
+        <button
+          :if={@cull_count > 0}
+          phx-click="set_mode"
+          phx-value-mode="cull"
+          class={finish_button(true)}
+        >
+          {if @mode == :cull, do: "Keep going", else: "Rate new photos"}
+        </button>
+        <.link :if={@cull_count == 0} navigate={~p"/"} class={finish_button(@rated_count == 0)}>
+          Import photos
+        </.link>
+        <button
+          :if={@rated_count > 0}
+          phx-click="set_mode"
+          phx-value-mode="rate"
+          class={finish_button(@cull_count == 0)}
+        >
+          {if @mode == :cull, do: "Take a second look", else: "Start again"}
+        </button>
+        <button :if={@queue != []} phx-click="nav" phx-value-dir="prev" class={finish_button(false)}>
+          ← Previous photo
+        </button>
+        <button :if={@undo != []} phx-click="undo" class={finish_button(false)}>Undo</button>
+        <.link navigate={~p"/gallery"} class={finish_button(false)}>Open the gallery</.link>
+      </div>
+    </div>
+    """
+  end
+
+  defp finish_button(true),
+    do: "rounded-full bg-kitty px-6 py-3 font-semibold transition hover:brightness-95"
+
+  defp finish_button(false),
+    do: "rounded-full border border-line bg-white px-6 py-3 transition-colors hover:bg-kitty-soft"
+
+  defp help(assigns) do
+    ~H"""
+    <div
+      id="review-help"
+      phx-click="toggle_help"
+      class="fixed inset-0 z-50 overflow-y-auto bg-ink/40 p-4 md:p-10"
+    >
+      <.focus_wrap
+        id="review-help-focus"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Keyboard shortcuts"
+        class="mx-auto max-w-md rounded-3xl bg-paper p-6 shadow-2xl"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <h2 class="font-serif text-2xl font-black tracking-tight">Keyboard shortcuts</h2>
+          <button phx-click="toggle_help" class="rounded-full bg-kitty px-5 py-2 font-semibold">
+            Done
+          </button>
+        </div>
+        <dl class="mt-5 space-y-3">
+          <div :for={{key, what} <- shortcuts()} class="flex items-center gap-4">
+            <dt class="w-20 shrink-0">
+              <kbd class="rounded-lg border border-line bg-white px-2 py-1 font-sans text-xs font-semibold">
+                {key}
+              </kbd>
+            </dt>
+            <dd>{what}</dd>
+          </div>
+        </dl>
+        <p class="mt-5 text-xs text-ink-soft">
+          Shortcuts wait while you're typing. Rejected photos stay in the gallery under Rejected.
+        </p>
+      </.focus_wrap>
     </div>
     """
   end
