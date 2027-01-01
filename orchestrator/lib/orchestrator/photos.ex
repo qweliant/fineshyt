@@ -160,17 +160,37 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  `{file name, original's path or nil}` for every photo that isn't rejected, for
-  `Orchestrator.Originals`. Takes `:project`, `:collection` and `:stars`.
+  What `Orchestrator.Originals` needs of every photo that isn't rejected. Takes
+  `:project`, `:collection`, `:stars` and `:ids`, and keeps the collection's or
+  the ids' order.
   """
-  def list_originals(opts) do
-    base_query(:all)
-    |> narrow(opts)
-    |> order_by([p], p.id)
-    |> select([p], {p.source_path, p.file_path})
-    |> Repo.all()
-    |> Enum.uniq_by(fn {source, file} -> source || file end)
-    |> Enum.map(fn {source, file} -> {Path.basename(source || file || "unknown"), source} end)
+  def list_for_export(opts) do
+    photos =
+      base_query(:all)
+      |> narrow(opts)
+      |> order_by([p], p.id)
+      |> select([p], struct(p, [:id, :source_path, :file_path]))
+      |> Repo.all()
+
+    cond do
+      opts[:ids] -> in_order(photos, opts[:ids])
+      opts[:collection] -> in_order(photos, collection_order(opts[:collection]))
+      true -> photos
+    end
+  end
+
+  defp in_order(photos, ids) do
+    places = ids |> Enum.with_index() |> Map.new()
+    Enum.sort_by(photos, &places[&1.id])
+  end
+
+  defp collection_order(id) do
+    Repo.all(
+      from m in "collection_photos",
+        where: m.collection_id == ^id,
+        order_by: [m.position, m.id],
+        select: m.photo_id
+    )
   end
 
   @doc """
@@ -270,10 +290,14 @@ defmodule Orchestrator.Photos do
     q
     |> apply_project_filter(opts[:project])
     |> apply_collection(opts[:collection])
+    |> apply_ids(opts[:ids])
     |> apply_kind(opts[:kind])
     |> apply_stars(opts[:stars])
     |> apply_search(opts[:search] || "")
   end
+
+  defp apply_ids(q, nil), do: q
+  defp apply_ids(q, ids), do: where(q, [p], p.id in ^ids)
 
   defp apply_collection(q, nil), do: q
 

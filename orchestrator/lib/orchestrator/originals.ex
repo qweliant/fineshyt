@@ -1,8 +1,9 @@
 defmodule Orchestrator.Originals do
   @moduledoc """
-  Copies the original files of a project or collection to a folder, for editing and printing.
+  Exports photos to a folder: the original files for editing and printing, or the
+  library's smaller JPEGs for sharing.
 
-  One export runs at a time, in the background, so leaving the page doesn't
+  They go in a folder of their own, named after the project or collection. One export runs at a time, in the background, so leaving the page doesn't
   stop it. Files already in the folder are never overwritten: the same photo is
   skipped, which also lets a stopped export carry on, and a different one with
   the same name gets a number.
@@ -10,7 +11,8 @@ defmodule Orchestrator.Originals do
 
   use GenServer
 
-  alias Orchestrator.{Photos, Sidecars}
+  alias Orchestrator.{Facet, Photos, Sidecars}
+  alias Orchestrator.Collections.Export
 
   @topic "originals"
   # Copied under this name first, so a half-copied photo never looks finished.
@@ -31,27 +33,105 @@ defmodule Orchestrator.Originals do
     * `:failed` — `{name, reason}` for each that couldn't be copied
     * `:state` — `:running`, `:done`, `:stopped`, `:full` or `:crashed`
   """
-  def status(server \\ __MODULE__), do: GenServer.call(server, :status)
+  def status, do: GenServer.call(__MODULE__, :status)
 
   @doc """
   Start copying the photos that `scope` selects, which is as in
-  `Photos.list_photos/1`. `name` is what to call them on screen.
+  `Photos.list_for_export/1`, to a folder called `name` inside `folder`.
 
-  `sheet` is an optional `{file name, function}` to write a text file next to
-  the photos at the end. The function gets a map of each original's path to the
-  name it has in the folder.
+  Options:
+
+    * `:export` — an `Orchestrator.Collections.Export`
+    * `:sheet` — from `Orchestrator.Collections.Sheet.new/2`
   """
-  def start(name, scope, folder, sheet \\ nil, server \\ __MODULE__) do
-    photos = Photos.list_originals(scope)
+  def start(name, scope, folder, options \\ []) do
+    export = options[:export] || Facet.cascade(Export, [])
+    photos = photos(scope, export)
+    target = target(folder, name)
 
     cond do
       Path.type(folder) != :absolute or not File.dir?(folder) -> {:error, :no_folder}
       photos == [] -> {:error, :no_photos}
-      true -> GenServer.call(server, {:start, name, Path.expand(folder), photos, sheet})
+      match?({:error, _}, File.mkdir_p(target)) -> {:error, :cant_write}
+      true -> GenServer.call(__MODULE__, {:start, name, target, photos, options[:sheet]})
     end
   end
 
-  def stop(server \\ __MODULE__), do: GenServer.call(server, :stop)
+  @doc """
+  Whether an export would find its files: `:total`, `:ready`, `:unknown` for
+  photos that don't know where their original is, and `:away` for ones whose
+  original isn't there now, such as on a drive that isn't plugged in.
+  """
+  def check(scope, export) do
+    photos = photos(scope, export)
+
+    states =
+      Enum.frequencies_by(photos, fn
+        %{source: nil} -> :unknown
+        %{source: source} -> if File.regular?(source), do: :ready, else: :away
+      end)
+
+    Map.merge(%{total: length(photos), ready: 0, unknown: 0, away: 0}, states)
+  end
+
+  # What to copy, and what to call it.
+  defp photos(scope, export) do
+    photos =
+      Photos.list_for_export(if export.stars == :four, do: [stars: "4"] ++ scope, else: scope)
+
+    digits = max(length(Integer.digits(length(photos))), 2)
+
+    for {photo, n} <- Enum.with_index(photos, 1) do
+      original = photo.source_path || photo.file_path || "unknown"
+
+      {source, file} =
+        case export.files do
+          :originals -> {photo.source_path, Path.basename(original)}
+          :jpegs -> {photo.file_path, Path.basename(original, Path.extname(original)) <> ".jpg"}
+        end
+
+      number = if export.numbered, do: String.pad_leading("#{n} ", digits + 1, "0"), else: ""
+      %{id: photo.id, source: source, file: number <> file}
+    end
+  end
+
+  @doc "The folder that `start/4` puts the photos in."
+  def target(folder, name) do
+    folder = Path.expand(folder)
+    name = folder_name(name)
+    # Choosing the same folder again to carry on shouldn't nest another.
+    if Path.basename(folder) == name, do: folder, else: Path.join(folder, name)
+  end
+
+  # Something every computer and drive accepts as a folder name.
+  defp folder_name(name) do
+    name =
+      name
+      |> String.replace(~r/[<>:"\/\\|?*\x00-\x1f]+/u, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+      |> String.trim_trailing(".")
+      |> String.trim()
+
+    cond do
+      name == "" -> "Photos"
+      name =~ ~r/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i -> name <> "_"
+      true -> name
+    end
+  end
+
+  @doc "Show the exported folder in Finder or Explorer."
+  def open_folder do
+    case status() do
+      %{folder: folder} -> Orchestrator.ProblemReport.open_path(folder)
+      _ -> :error
+    end
+  end
+
+  def stop, do: GenServer.call(__MODULE__, :stop)
+
+  @doc "Forget the last export, if it has finished."
+  def dismiss, do: GenServer.call(__MODULE__, :dismiss)
 
   @impl GenServer
   def init(_), do: {:ok, %{export: nil, task: nil}}
@@ -91,6 +171,9 @@ defmodule Orchestrator.Originals do
 
   def handle_call(:stop, _from, state), do: {:reply, :ok, state}
 
+  def handle_call(:dismiss, _from, %{task: nil} = state), do: {:reply, :ok, update(state, nil)}
+  def handle_call(:dismiss, _from, state), do: {:reply, :ok, state}
+
   @impl GenServer
   def handle_info({:copied, name, result}, %{export: export} = state) do
     export =
@@ -128,17 +211,17 @@ defmodule Orchestrator.Originals do
 
   defp copy_all(photos, folder, sheet, report) do
     {state, files} =
-      Enum.reduce_while(photos, {:done, %{}}, fn {name, source}, {_, files} ->
-        case copy_photo(source, folder) do
+      Enum.reduce_while(photos, {:done, %{}}, fn photo, {_, files} ->
+        case copy_photo(photo.source, Path.join(folder, photo.file)) do
           {:error, :enospc} ->
             {:halt, {:full, files}}
 
           {result, target} when result in [:copied, :already_there] ->
-            report.(name, result)
-            {:cont, {:done, Map.put(files, source, Path.basename(target))}}
+            report.(photo.file, result)
+            {:cont, {:done, Map.put(files, photo.id, Path.basename(target))}}
 
           problem ->
-            report.(name, problem)
+            report.(photo.file, problem)
             {:cont, {:done, files}}
         end
       end)
@@ -165,12 +248,12 @@ defmodule Orchestrator.Originals do
     end
   end
 
-  defp copy_photo(nil, _folder), do: :missing
+  defp copy_photo(nil, _target), do: :missing
 
-  defp copy_photo(source, folder) do
+  defp copy_photo(source, target) do
     case File.stat(source, time: :posix) do
       {:ok, %{type: :regular} = stat} ->
-        {result, target} = free_name(Path.join(folder, Path.basename(source)), stat)
+        {result, target} = free_name(target, stat)
 
         with :ok <- if(result == :new, do: copy(source, target, stat), else: :ok),
              :ok <- copy_sidecar(source, target),

@@ -1,13 +1,14 @@
 defmodule OrchestratorWeb.ProjectsLive do
   use OrchestratorWeb, :live_view
 
-  alias Orchestrator.{Collections, Originals, Photos}
+  alias Orchestrator.{Collections, Photos}
+  alias OrchestratorWeb.ExportPanel
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     if connected?(socket) do
       Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
-      Originals.subscribe()
+      ExportPanel.subscribe()
     end
 
     {:ok,
@@ -16,7 +17,6 @@ defmodule OrchestratorWeb.ProjectsLive do
      |> assign(:project_photos, [])
      |> assign(:project_count, 0)
      |> assign(:projects, Photos.list_projects_with_covers())
-     |> assign(:export, Originals.status())
      |> assign(:export_open, false)
      |> assign(:collections, [])}
   end
@@ -66,14 +66,14 @@ defmodule OrchestratorWeb.ProjectsLive do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
-  def handle_info(:export_started, socket), do: {:noreply, assign(socket, :export_open, false)}
-  def handle_info({:originals, export}, socket), do: {:noreply, assign(socket, :export, export)}
+  def handle_info(:close_export, socket), do: {:noreply, assign(socket, :export_open, false)}
+  def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
 
   def handle_info({:photo_ready, _id}, socket) do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
-  def handle_info(_unhandled, socket), do: {:noreply, socket}
+  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
   # ── render ────────────────────────────────────────────────────────────────
 
@@ -130,19 +130,17 @@ defmodule OrchestratorWeb.ProjectsLive do
             :if={@selected_project && @project_count > 0}
             type="button"
             phx-click="toggle_export"
-            aria-expanded={to_string(@export_open)}
             class="mt-4 shrink-0 rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95 md:mt-0"
           >
-            Export originals
+            Export
           </button>
         </div>
 
         <.live_component
-          module={OrchestratorWeb.ExportPanel}
+          module={ExportPanel}
           id="export"
-          name={@selected_project}
+          name={@selected_project || ""}
           scope={[project: @selected_project]}
-          export={@export}
           open={@selected_project != nil and @export_open}
         />
 
@@ -159,10 +157,10 @@ defmodule OrchestratorWeb.ProjectsLive do
             {collection.name} <span class="text-ink-soft">{count}</span>
           </.link>
           <.link
-            navigate={~p"/gallery?project=#{@selected_project}"}
+            navigate={~p"/gallery?#{%{project: @selected_project, add_to: "new"}}"}
             class="rounded-full border border-dashed border-line px-4 py-1.5 text-ink-soft transition-colors hover:border-kitty hover:text-ink"
           >
-            + Pick photos for one
+            + New collection
           </.link>
         </div>
 

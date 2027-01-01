@@ -12,7 +12,7 @@ defmodule Orchestrator.Collections.Item do
     field :position, :integer, default: 0
     field :caption, :string
     field :done, :boolean, default: false
-    # Only if it's different from the collection's.
+    # Only what's different from the collection's. See `Orchestrator.Facet`.
     embeds_one :print, Print, on_replace: :delete
   end
 

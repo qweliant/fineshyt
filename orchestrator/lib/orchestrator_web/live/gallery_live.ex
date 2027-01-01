@@ -41,6 +41,7 @@ defmodule OrchestratorWeb.GalleryLive do
   use OrchestratorWeb, :live_view
 
   alias Orchestrator.{Collections, Photos}
+  alias OrchestratorWeb.{CollectDialog, ExportPanel}
 
   # ── HEEx atoms ───────────────────────────────────────────────────────────
   # Mirror the design's React atoms (kit.jsx). Each one collapses ~100 chars
@@ -198,7 +199,10 @@ defmodule OrchestratorWeb.GalleryLive do
   """
   @impl Phoenix.LiveView
   def mount(params, _session, socket) do
-    if connected?(socket), do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+      ExportPanel.subscribe()
+    end
 
     socket =
       socket
@@ -209,6 +213,15 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:project_filter, params["project"])
       |> assign(:collections, Collections.list())
       |> assign(:collection, find_collection(params["collection"]))
+      # Choosing photos for a collection, or `:new` for one still to be made.
+      |> assign(
+        :adding,
+        if(params["add_to"] == "new", do: :new, else: find_collection(params["add_to"]))
+      )
+      # Photos in the "Add to collection" window, and whether export is open.
+      |> assign(:collecting, nil)
+      |> assign(:collected?, false)
+      |> assign(:export_open, false)
       |> assign(:kind, nil)
       |> assign(:stars, nil)
       |> assign(:viewing, nil)
@@ -253,7 +266,29 @@ defmodule OrchestratorWeb.GalleryLive do
     end
   end
 
+  # Which photos on the page are in the collection being added to already.
   defp load_photos(socket) do
+    socket = fetch_photos(socket)
+
+    added =
+      case socket.assigns.adding do
+        %{} = collection ->
+          Collections.among(collection, Enum.map(socket.assigns.photos, & &1.id))
+
+        _ ->
+          MapSet.new()
+      end
+
+    assign(socket, :added, added)
+  end
+
+  # The selection as seen on the page, not by id, so collections keep that order.
+  defp selected_ids(%{assigns: %{selected: selected, photos: photos}}) do
+    seen = for %{id: id} <- photos, id in selected, do: id
+    seen ++ Enum.reject(selected, &(&1 in seen))
+  end
+
+  defp fetch_photos(socket) do
     opts = query_opts(socket)
 
     if socket.assigns.sort == :vibe_desc do
@@ -401,6 +436,11 @@ defmodule OrchestratorWeb.GalleryLive do
     * `"bulk_assign_project"` — `%{"name" => name}`. Project chip click
       in the bulk toolbar.
     * `"bulk_assign_input"` — bulk new-project form submit.
+    * `"collect"` — open the "Add to collection" window for one photo
+      (`%{"id" => id}`) or the selection.
+    * `"start_adding"`, `"add_selected"`, `"stop_adding"` — clicking photos to
+      choose them for a collection, as `/gallery?add_to=ID` (or `new`) does.
+    * `"open_export"` — export the selection, collection or project.
     * `"bulk_reject"` — soft-reject every photo in `:selected`.
     * `"empty_trash"` — hard-delete every soft-rejected photo. Only
       enabled on the Rejected tab.
@@ -483,6 +523,10 @@ defmodule OrchestratorWeb.GalleryLive do
 
   @impl Phoenix.LiveView
   def handle_event("viewer_key", %{"mod" => true}, socket), do: {:noreply, socket}
+
+  # Typing in a window on top of the viewer isn't for the viewer.
+  def handle_event("viewer_key", _params, %{assigns: %{collecting: [_ | _]}} = socket),
+    do: {:noreply, socket}
 
   def handle_event("viewer_key", _params, %{assigns: %{viewing: nil}} = socket),
     do: {:noreply, socket}
@@ -647,7 +691,7 @@ defmodule OrchestratorWeb.GalleryLive do
 
   def handle_event("select_all", _, socket) do
     ids = Enum.map(socket.assigns.photos, & &1.id) |> MapSet.new()
-    {:noreply, assign(socket, :selected, ids)}
+    {:noreply, assign(socket, :selected, MapSet.difference(ids, socket.assigns.added))}
   end
 
   def handle_event("clear_selection", _, socket) do
@@ -684,28 +728,35 @@ defmodule OrchestratorWeb.GalleryLive do
       else: handle_event("bulk_assign_project", %{"name" => name}, socket)
   end
 
-  def handle_event("bulk_collect", %{"name" => name}, socket) do
-    # Clicked through the page's order, not by id, so they're kept as seen.
-    selected = socket.assigns.selected
-    seen = for %{id: id} <- socket.assigns.photos, id in selected, do: id
-    ids = seen ++ Enum.reject(selected, &(&1 in seen))
+  def handle_event("collect", %{"id" => id}, socket),
+    do: {:noreply, assign(socket, :collecting, [String.to_integer(id)])}
 
-    with true <- ids != [], {:ok, collection} <- Collections.find_or_create(name) do
-      added = Collections.add(collection, ids)
-      already = length(ids) - added
-
-      message =
-        "Added #{added} #{if added == 1, do: "photo", else: "photos"} to “#{collection.name}”." <>
-          if(already > 0, do: " #{already} already there.", else: "")
-
-      {:noreply,
-       socket
-       |> assign(selected: MapSet.new(), collections: Collections.list())
-       |> put_flash(:info, message)}
-    else
-      _ -> {:noreply, put_flash(socket, :error, "Type a name for the collection first.")}
-    end
+  def handle_event("collect", _, socket) do
+    ids = selected_ids(socket)
+    {:noreply, assign(socket, :collecting, if(ids != [], do: ids))}
   end
+
+  def handle_event("start_adding", _, socket) do
+    {:noreply, socket |> assign(adding: :new, selected: MapSet.new()) |> load_photos()}
+  end
+
+  def handle_event("add_selected", _, %{assigns: %{adding: %{} = collection}} = socket) do
+    added = Collections.add(collection, selected_ids(socket))
+    photos = if added == 1, do: "1 photo", else: "#{added} photos"
+
+    {:noreply,
+     socket
+     |> assign(:selected, MapSet.new())
+     |> put_flash(:info, "Added #{photos} to “#{collection.name}”.")
+     |> load_photos()}
+  end
+
+  def handle_event("add_selected", params, socket), do: handle_event("collect", params, socket)
+
+  def handle_event("stop_adding", _, socket),
+    do: {:noreply, socket |> assign(adding: nil, selected: MapSet.new()) |> load_photos()}
+
+  def handle_event("open_export", _, socket), do: {:noreply, assign(socket, :export_open, true)}
 
   def handle_event("bulk_take_out", _, %{assigns: %{collection: %{} = collection}} = socket) do
     Collections.remove(collection, MapSet.to_list(socket.assigns.selected))
@@ -1257,7 +1308,36 @@ defmodule OrchestratorWeb.GalleryLive do
     {:noreply, refresh_in_place(socket)}
   end
 
-  def handle_info(_unhandled, socket), do: {:noreply, socket}
+  def handle_info(:close_export, socket), do: {:noreply, assign(socket, :export_open, false)}
+  def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
+
+  def handle_info(:collected, socket), do: {:noreply, assign(socket, :collected?, true)}
+
+  def handle_info({:collected_in, collection}, %{assigns: %{adding: :new}} = socket),
+    do: {:noreply, push_navigate(socket, to: ~p"/collections/#{collection.id}")}
+
+  def handle_info({:collected_in, collection}, socket) do
+    {:noreply,
+     socket
+     |> put_flash(:info, "Added to your new collection “#{collection.name}”.")
+     |> assign(:collected?, true)
+     |> finish_collecting()}
+  end
+
+  def handle_info(:close_collect, socket), do: {:noreply, finish_collecting(socket)}
+
+  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
+
+  # The selection is done with once it's in a collection, but not if the window
+  # was for another photo or nothing came of it.
+  defp finish_collecting(%{assigns: %{collecting: ids, collected?: collected?}} = socket) do
+    used? = collected? and MapSet.equal?(MapSet.new(ids || []), socket.assigns.selected)
+
+    socket
+    |> assign(collecting: nil, collected?: false, collections: Collections.list())
+    |> assign(:selected, if(used?, do: MapSet.new(), else: socket.assigns.selected))
+    |> then(&if(collected? and &1.assigns.collection, do: load_photos(&1), else: &1))
+  end
 
   # ── view helpers for the Survey/Inspector UI ─────────────────────────────
 
@@ -1541,6 +1621,14 @@ defmodule OrchestratorWeb.GalleryLive do
             Reject
           </button>
           <button
+            :if={@photo.curation_status != "rejected"}
+            phx-click="collect"
+            phx-value-id={@photo.id}
+            class={viewer_button()}
+          >
+            Add to collection
+          </button>
+          <button
             phx-click="viewer_key"
             phx-value-key="ArrowRight"
             disabled={@index + 1 >= @count}
@@ -1591,17 +1679,24 @@ defmodule OrchestratorWeb.GalleryLive do
           <span class="font-sans text-sm tabular-nums text-ink-soft">
             {@total} {if @total == 1, do: "photo", else: "photos"}
           </span>
-          <.link
-            :if={@collection || @project_filter not in [nil, ""]}
-            navigate={
-              if @collection,
-                do: ~p"/collections/#{@collection.id}?export=1",
-                else: ~p"/projects?#{%{p: @project_filter, export: 1}}"
-            }
-            class="ml-auto rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
-          >
-            Export originals
-          </.link>
+          <div :if={@filter not in [:bursts, :copies, :rejected]} class="ml-auto flex gap-3">
+            <button
+              :if={!@adding}
+              type="button"
+              phx-click="start_adding"
+              class="rounded-full border border-line bg-white px-5 py-3 font-sans text-sm font-semibold transition-colors hover:bg-kitty-soft"
+            >
+              + New collection
+            </button>
+            <button
+              :if={MapSet.size(@selected) == 0 and (@collection || @project_filter not in [nil, ""])}
+              type="button"
+              phx-click="open_export"
+              class="rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
+            >
+              Export
+            </button>
+          </div>
         </div>
 
         <%!-- Search + Sort bar (hidden on Bursts/Copies — those tabs replace the whole view) --%>
@@ -2036,7 +2131,48 @@ defmodule OrchestratorWeb.GalleryLive do
         </div>
 
         <%!-- Selection toolbar (sticky-feeling, only when there's a selection) --%>
-        <%= if MapSet.size(@selected) > 0 do %>
+        <div
+          :if={@adding}
+          id="adding"
+          class="sticky top-20 z-30 mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-kitty-soft px-5 py-4 font-sans text-sm shadow-lg shadow-ink/10"
+        >
+          <p class="mr-auto">
+            <b>{if @adding == :new, do: "New collection.", else: "Adding to “#{@adding.name}”."}</b>
+            Click the photos you want. Search and filters work as usual.
+          </p>
+          <button
+            type="button"
+            phx-click="add_selected"
+            disabled={MapSet.size(@selected) == 0}
+            class="rounded-full bg-kitty px-6 py-2.5 font-semibold transition-colors hover:bg-[#ff9fb6] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {if @adding == :new, do: "Next", else: "Add"} ({MapSet.size(@selected)})
+          </button>
+          <button
+            type="button"
+            phx-click="select_all"
+            class="rounded-full border border-line bg-white px-5 py-2.5 hover:border-kitty"
+          >
+            Whole page
+          </button>
+          <.link
+            :if={@adding != :new}
+            navigate={~p"/collections/#{@adding.id}"}
+            class="rounded-full border border-line bg-white px-5 py-2.5 hover:border-kitty"
+          >
+            Done
+          </.link>
+          <button
+            :if={@adding == :new}
+            type="button"
+            phx-click="stop_adding"
+            class="rounded-full border border-line bg-white px-5 py-2.5 hover:border-kitty"
+          >
+            Cancel
+          </button>
+        </div>
+
+        <%= if MapSet.size(@selected) > 0 and !@adding do %>
           <div class="sticky top-20 z-30 mb-4 flex flex-col md:flex-row md:flex-wrap md:items-center gap-3 rounded-2xl border border-line bg-white p-3 shadow-lg shadow-ink/10">
             <p class="shrink-0 px-2 font-sans text-sm font-semibold text-ink">
               {MapSet.size(@selected)} selected
@@ -2074,24 +2210,20 @@ defmodule OrchestratorWeb.GalleryLive do
               </button>
             </form>
 
-            <form id="collect-form" phx-submit="bulk_collect" class="flex min-w-[180px] flex-1 gap-1">
-              <input
-                type="text"
-                name="name"
-                placeholder="Collection name"
-                aria-label="Add to collection"
-                list="collection-names"
-                autocomplete="off"
-                maxlength="100"
-                class="min-w-0 flex-1 rounded-full border border-line bg-transparent px-4 py-1.5 font-sans text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none"
-              />
-              <button
-                type="submit"
-                class="shrink-0 rounded-full bg-kitty px-4 py-1.5 font-sans text-sm font-semibold transition-colors hover:bg-[#ff9fb6]"
-              >
-                Add to collection
-              </button>
-            </form>
+            <button
+              type="button"
+              phx-click="collect"
+              class="shrink-0 rounded-full bg-kitty px-4 py-1.5 font-sans text-sm font-semibold transition-colors hover:bg-[#ff9fb6]"
+            >
+              Add to collection
+            </button>
+            <button
+              type="button"
+              phx-click="open_export"
+              class="shrink-0 rounded-full px-3 py-1.5 font-sans text-sm transition-colors hover:bg-kitty-soft"
+            >
+              Export
+            </button>
 
             <button
               :if={@collection}
@@ -2233,6 +2365,23 @@ defmodule OrchestratorWeb.GalleryLive do
 
                   <%!-- Hover overlay — failed variant --%>
                   <%= cond do %>
+                    <% @adding != nil -> %>
+                      <button
+                        type="button"
+                        phx-click="toggle_select"
+                        phx-value-id={photo.id}
+                        disabled={photo.id in @added}
+                        aria-pressed={to_string(selected?)}
+                        aria-label={"Choose #{photo.subject || "this photo"}"}
+                        class="absolute inset-0 z-10 cursor-pointer transition-colors hover:bg-kitty/20 disabled:cursor-default disabled:bg-paper/60"
+                      >
+                        <span
+                          :if={photo.id in @added}
+                          class="rounded-full bg-white px-3 py-1 font-sans text-xs font-semibold"
+                        >
+                          Already in it
+                        </span>
+                      </button>
                     <% photo.curation_status == "failed" and @filter == :failed -> %>
                       <div class="absolute inset-0 bg-[#111111]/85 isolate opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300 flex flex-col justify-center items-center gap-3 p-4">
                         <button
@@ -2419,6 +2568,15 @@ defmodule OrchestratorWeb.GalleryLive do
                           </button>
                         </div>
 
+                        <button
+                          type="button"
+                          phx-click="collect"
+                          phx-value-id={photo.id}
+                          class="mt-3 self-end rounded-full bg-kitty px-3 py-1 font-sans text-xs font-semibold text-ink transition-colors hover:bg-[#ff9fb6]"
+                        >
+                          + Collection
+                        </button>
+
                         <form phx-submit="set_project" class="mt-2 flex gap-1 pl-8">
                           <input type="hidden" name="_id" value={photo.id} />
                           <input
@@ -2478,9 +2636,33 @@ defmodule OrchestratorWeb.GalleryLive do
           <option :for={project <- @projects} value={project}></option>
         </datalist>
 
-        <datalist id="collection-names">
-          <option :for={collection <- @collections} value={collection.name}></option>
-        </datalist>
+        <% selection? = MapSet.size(@selected) > 0 %>
+        <.live_component
+          module={ExportPanel}
+          id="export"
+          name={
+            cond do
+              selection? -> "Selected photos"
+              @collection -> @collection.name
+              true -> @project_filter || ""
+            end
+          }
+          scope={
+            cond do
+              selection? -> [ids: MapSet.to_list(@selected)]
+              @collection -> [collection: @collection.id]
+              true -> [project: @project_filter]
+            end
+          }
+          collection={if selection?, do: nil, else: @collection}
+          open={@export_open}
+        />
+        <.live_component
+          :if={@collecting}
+          module={CollectDialog}
+          id="collect"
+          photo_ids={@collecting}
+        />
 
         <.photo_viewer
           :if={@viewing}

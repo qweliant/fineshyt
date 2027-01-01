@@ -5,13 +5,14 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   import OrchestratorWeb.CollectionTools
 
-  alias Orchestrator.{Collections, Originals}
-  alias Orchestrator.Collections.{OrderSheet, Print, Type}
+  alias Orchestrator.Collections
+  alias Orchestrator.Collections.{Print, Type}
+  alias OrchestratorWeb.ExportPanel
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
-    if connected?(socket), do: Originals.subscribe()
-    {:ok, assign(socket, export: Originals.status(), error: nil, editing: false, picked: nil)}
+    if connected?(socket), do: ExportPanel.subscribe()
+    {:ok, assign(socket, error: nil, editing: false, picked: nil)}
   end
 
   @impl Phoenix.LiveView
@@ -140,9 +141,13 @@ defmodule OrchestratorWeb.CollectionsLive do
     do: {:noreply, update(socket, :export_open, &(not &1))}
 
   @impl Phoenix.LiveView
-  def handle_info({:originals, export}, socket), do: {:noreply, assign(socket, :export, export)}
-  def handle_info(:export_started, socket), do: {:noreply, assign(socket, :export_open, false)}
-  def handle_info(_, socket), do: {:noreply, socket}
+  def handle_info(:close_export, socket), do: {:noreply, assign(socket, :export_open, false)}
+
+  def handle_info({:collection_changed, collection}, socket),
+    do: {:noreply, assign(socket, :collection, collection)}
+
+  def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
+  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
   defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
 
@@ -158,15 +163,6 @@ defmodule OrchestratorWeb.CollectionsLive do
         else: MapSet.new()
 
     assign(socket, type: type, items: items, wide: wide)
-  end
-
-  # Worked out when the export starts, so the export needs nothing from here.
-  defp sheet(%{type: type, collection: collection, items: items}) do
-    if Type.tool?(type, :frame) do
-      prints = Enum.map(items, &{&1.photo.source_path, Collections.print(collection, &1)})
-      name = String.replace(collection.name, ~r/[^\p{L}\p{N} _-]+/u, " ") |> String.trim()
-      {String.trim("#{name} order") <> ".csv", &OrderSheet.build(prints, &1)}
-    end
   end
 
   defp message(%{errors: [{_, {message, _}} | _]}), do: message
@@ -230,8 +226,10 @@ defmodule OrchestratorWeb.CollectionsLive do
       <Layouts.bow class="mx-auto mb-5 h-10 w-16" />
       <p class="text-xl italic text-ink-soft">No collections yet.</p>
       <p class="mt-4 font-sans text-sm text-ink-soft">
-        Select photos in the <.link navigate={~p"/gallery"} class="underline">gallery</.link>, then
-        add them to a collection.
+        Make one above, or start by choosing photos in the <.link
+          navigate={~p"/gallery?add_to=new"}
+          class="underline"
+        >gallery</.link>.
       </p>
     </div>
 
@@ -350,32 +348,42 @@ defmodule OrchestratorWeb.CollectionsLive do
         </p>
       </div>
 
-      <button
-        :if={@items != [] and !@editing}
-        type="button"
-        phx-click="toggle_export"
-        aria-expanded={to_string(@export_open)}
-        class="shrink-0 rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
-      >
-        Export originals
-      </button>
+      <div :if={@items != [] and !@editing} class="flex flex-wrap gap-3 font-sans text-sm">
+        <.link
+          navigate={~p"/gallery?add_to=#{@collection.id}"}
+          class="rounded-full border border-line bg-white px-6 py-3 font-semibold transition-colors hover:bg-kitty-soft"
+        >
+          + Add photos
+        </.link>
+        <button
+          type="button"
+          phx-click="toggle_export"
+          class="rounded-full bg-kitty px-6 py-3 font-semibold transition hover:brightness-95"
+        >
+          Export
+        </button>
+      </div>
     </div>
 
     <.live_component
-      module={OrchestratorWeb.ExportPanel}
+      module={ExportPanel}
       id="export"
       name={@collection.name}
       scope={[collection: @collection.id]}
-      export={@export}
+      collection={@collection}
       open={@export_open and @items != []}
-      sheet={sheet(assigns)}
     />
 
-    <p :if={@items == []} class="py-24 text-center font-sans text-sm text-ink-soft">
-      Nothing here yet. Select photos in the
-      <.link navigate={~p"/gallery"} class="underline">gallery</.link>
-      and add them to “{@collection.name}”.
-    </p>
+    <div :if={@items == [] and !@editing} class="py-20 text-center font-sans text-sm">
+      <Layouts.bow class="mx-auto mb-5 h-10 w-16" />
+      <p class="text-ink-soft">Nothing here yet.</p>
+      <.link
+        navigate={~p"/gallery?add_to=#{@collection.id}"}
+        class="mt-5 inline-block rounded-full bg-kitty px-8 py-4 text-base font-bold transition hover:brightness-95"
+      >
+        + Add photos
+      </.link>
+    </div>
 
     <%= cond do %>
       <% @items == [] -> %>

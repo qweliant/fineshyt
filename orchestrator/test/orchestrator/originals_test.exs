@@ -3,7 +3,8 @@ defmodule Orchestrator.OriginalsTest do
 
   import Phoenix.LiveViewTest
 
-  alias Orchestrator.{Originals, Photos}
+  alias Orchestrator.{Facet, Originals, Photos}
+  alias Orchestrator.Collections.Export
 
   @moduletag :tmp_dir
 
@@ -11,8 +12,13 @@ defmodule Orchestrator.OriginalsTest do
     [camera, other, out] = for name <- ~w(camera other out), do: Path.join(dir, name)
     Enum.each([camera, other, out], &File.mkdir_p!/1)
     Originals.subscribe()
-    on_exit(fn -> Originals.stop() end)
-    %{camera: camera, other: other, out: out}
+
+    on_exit(fn ->
+      Originals.stop()
+      Originals.dismiss()
+    end)
+
+    %{camera: camera, other: other, parent: out, out: Path.join(out, "Print")}
   end
 
   defp original(dir, name, content, attrs \\ %{}) do
@@ -28,8 +34,9 @@ defmodule Orchestrator.OriginalsTest do
     {:ok, _} = Photos.create_photo(Map.merge(Map.put(base, :source_path, path), attrs))
   end
 
-  defp export(folder, stars \\ nil) do
-    assert :ok = Originals.start("Print", [project: "Print", stars: stars], folder)
+  defp export(folder, choices \\ %{}) do
+    options = [export: Facet.cascade(Export, [choices])]
+    assert :ok = Originals.start("Print", [project: "Print"], folder, options)
     finished()
   end
 
@@ -48,9 +55,10 @@ defmodule Orchestrator.OriginalsTest do
     original(ctx.camera, "no.tif", "x", %{curation_status: "rejected"})
     original(ctx.camera, "else.tif", "x", %{project: "Other"})
     photo(Path.join(ctx.camera, "unplugged.tif"), %{})
+    File.mkdir_p!(ctx.out)
     File.write!(Path.join(ctx.out, "a.xmp"), "newer edits")
 
-    assert %{state: :done, copied: 2, missing: ["unplugged.tif"], failed: []} = export(ctx.out)
+    assert %{state: :done, copied: 2, missing: ["unplugged.tif"], failed: []} = export(ctx.parent)
     assert Enum.sort(File.ls!(ctx.out)) == ["a (2).tif", "a.tif", "a.xmp"]
     assert File.read!(Path.join(ctx.out, "a.tif")) == "first"
     assert File.read!(Path.join(ctx.out, "a (2).tif")) == "other"
@@ -59,23 +67,39 @@ defmodule Orchestrator.OriginalsTest do
     assert File.stat!(Path.join(ctx.out, "a.tif")).access == :read_write
 
     # Again: nothing new. After an edit: the edit stays, and the original is added.
-    assert %{copied: 0, already_there: 2} = export(ctx.out)
+    assert %{copied: 0, already_there: 2} = export(ctx.parent)
     File.write!(Path.join(ctx.out, "a.tif"), "touched up")
-    assert %{copied: 1, already_there: 1} = export(ctx.out)
+    assert %{copied: 1, already_there: 1} = export(ctx.parent)
     assert File.read!(Path.join(ctx.out, "a.tif")) == "touched up"
     assert File.read!(Path.join(ctx.out, "a (3).tif")) == "first"
 
-    # Exporting to where they already are changes nothing.
-    before = File.ls!(ctx.camera)
-    export(ctx.camera)
-    assert "a.tif" in before and File.read!(first) == "first"
+    # Choosing the folder it made carries on in there.
+    assert %{copied: 0, already_there: 2, folder: folder} = export(ctx.out)
+    assert folder == ctx.out
   end
 
-  test "can be limited to 4 stars and up", ctx do
-    original(ctx.camera, "good.tif", "g", %{user_rating: 4})
+  test "stars, numbers, small JPEGs, and what's ready", ctx do
+    library = Path.join(ctx.parent, "library.jpg")
+    File.write!(library, "small")
     original(ctx.camera, "ok.tif", "o", %{user_rating: 3})
-    export(ctx.out, "4")
-    assert File.ls!(ctx.out) == ["good.tif"]
+    original(ctx.camera, "good.tif", "g", %{user_rating: 4, file_path: library})
+    photo(nil, %{user_rating: 5, file_path: library})
+
+    choices = Facet.cascade(Export, [%{stars: :four, numbered: true}])
+    check = Originals.check([project: "Print"], choices)
+    assert check == %{total: 2, ready: 1, unknown: 1, away: 0}
+
+    export(ctx.parent, %{stars: :four, numbered: true})
+    assert File.ls!(ctx.out) == ["01 good.tif"]
+
+    File.rm_rf!(ctx.out)
+    assert %{copied: 2, missing: []} = export(ctx.parent, %{stars: :four, files: :jpegs})
+    assert Enum.sort(File.ls!(ctx.out)) == ["good.jpg", "library.jpg"]
+  end
+
+  test "folder names work on every computer" do
+    names = %{"Hall/way: 1?" => "Hall way 1", "con" => "con_", " .. " => "Photos", "Été" => "Été"}
+    for {name, folder} <- names, do: assert(Originals.target("/a", name) == "/a/" <> folder)
   end
 
   test "exports from the project page", %{conn: conn} = ctx do
@@ -83,30 +107,47 @@ defmodule Orchestrator.OriginalsTest do
     photo("/unplugged/b.tif", %{})
     {:ok, view, html} = live(conn, "/projects?p=Print")
     assert html =~ "2 photos"
-    view |> element("button", "Export originals") |> render_click()
-    assert has_element?(view, "#export-form")
+    view |> element("button", "Export") |> render_click()
+    assert render_async(view, 2_000) =~ "1 of 2 photos can be exported right now."
+    assert render(view) =~ "1 photo can&#39;t be reached"
 
-    # Filtering the gallery by project offers it too, straight to the form.
+    # Filtering the gallery by project offers it too.
     {:ok, view, _} = live(conn, "/gallery")
-    refute has_element?(view, "a", "Export originals")
+    refute has_element?(view, "[phx-click=open_export]")
     render_click(view, "set_project_filter", %{"project" => "Print"})
-    link = element(view, "a", "Export originals")
-    {:ok, view, _} = link |> render_click() |> follow_redirect(conn)
+    view |> element("[phx-click=open_export]") |> render_click()
 
     form = form(view, "#export-form")
     assert render_submit(form, %{"folder" => "/no/such/folder"}) =~ "folder doesn&#39;t exist"
-    assert render_submit(form, %{"folder" => ctx.out, "stars" => "4"}) =~ "4 stars or more"
-    render_submit(form, %{"folder" => ctx.out, "stars" => ""})
+    stars = %{"export" => %{"stars" => "four"}}
+    render_change(form, stars)
+    assert render_submit(form, %{"folder" => ctx.parent}) =~ "4 stars or more"
+    render_change(form, %{"export" => %{"stars" => "any"}})
+    assert render_change(form, %{"folder" => ctx.parent}) =~ ctx.out
+    render_submit(form, %{"folder" => ctx.parent})
     finished()
 
     html = render(view)
     assert html =~ "Finished exporting"
-    assert html =~ "1 photo copied"
+    assert html =~ "1 photo exported"
     assert html =~ "b.tif"
+    refute has_element?(view, "#export-form")
     assert File.ls!(ctx.out) == ["a.tif"]
 
     # Still there after leaving the page.
     {:ok, _, html} = live(conn, "/projects")
     assert html =~ "Finished exporting"
+  end
+
+  test "exports just the selected photos", %{conn: conn} = ctx do
+    original(ctx.camera, "a.tif", "a", %{subject: "A"})
+    original(ctx.camera, "b.tif", "b", %{subject: "B"})
+    [%{id: id}] = Photos.list_photos(search: "B")
+    {:ok, view, _} = live(conn, "/gallery")
+    render_click(view, "toggle_select", %{"id" => "#{id}"})
+    view |> element("[phx-click=open_export]") |> render_click()
+    view |> form("#export-form") |> render_submit(%{"folder" => ctx.parent})
+    finished()
+    assert File.ls!(Path.join(ctx.parent, "Selected photos")) == ["b.tif"]
   end
 end

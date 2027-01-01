@@ -11,9 +11,9 @@ defmodule Orchestrator.Collections do
 
   import Ecto.Query
 
-  alias Orchestrator.Collections.{Collection, Item, Print}
+  alias Orchestrator.Collections.{Collection, Export, Item, Print, Type}
   alias Orchestrator.Photos.Photo
-  alias Orchestrator.{Jpeg, Photos, Repo}
+  alias Orchestrator.{Facet, Jpeg, Photos, Repo}
 
   @doc "All collections by name, without counts."
   def list, do: Repo.all(from c in Collection, order_by: fragment("lower(?)", c.name))
@@ -122,27 +122,53 @@ defmodule Orchestrator.Collections do
     :ok
   end
 
-  @doc "How a photo is printed: its own way, or the collection's."
+  @doc "How a photo is printed, or the collection as a whole."
   def print(%Collection{} = collection, item \\ nil),
-    do: (item && item.print) || collection.print || %Print{}
+    do: Facet.cascade(Print, [type(collection, :print), collection.print, item && item.print])
 
-  @doc "Change how the whole collection is printed, or one photo if given its item."
-  def set_print(%Collection{} = collection, nil, attrs) do
-    save_print(collection, print(collection), attrs)
-  end
+  @doc "What exporting the collection gives you."
+  def export(%Collection{} = collection),
+    do: Facet.cascade(Export, [type(collection, :export), collection.export])
 
-  def set_print(%Collection{} = collection, %Item{} = item, attrs) do
-    save_print(item, print(collection, item), attrs)
-  end
+  defp type(collection, facet), do: Type.get(collection.type).facets[facet]
 
-  defp save_print(owner, current, attrs) do
-    with {:ok, print} <- current |> Print.changeset(attrs) |> Ecto.Changeset.apply_action(:update) do
-      owner |> Ecto.Changeset.change(print: Map.from_struct(print)) |> Repo.update()
-    end
+  @doc "Decide print settings for the whole collection, or one photo if given its item."
+  def set_print(collection, item, attrs),
+    do: set_facet(item || collection, :print, Print, print(collection, item), attrs)
+
+  def set_export(collection, attrs),
+    do: set_facet(collection, :export, Export, export(collection), attrs)
+
+  defp set_facet(owner, field, facet, in_force, attrs) do
+    attrs = Facet.changed(in_force, attrs)
+
+    with {:ok, level} <- Facet.change(facet, Map.fetch!(owner, field), attrs),
+         do: owner |> Ecto.Changeset.change([{field, level}]) |> Repo.update()
   end
 
   @doc "Print a photo like the rest of its collection again."
   def clear_print(%Item{} = item), do: item |> Ecto.Changeset.change(print: nil) |> Repo.update()
+
+  @doc "Which of these photos are in the collection."
+  def among(%Collection{id: id}, photo_ids) do
+    from(m in Item,
+      where: m.collection_id == ^id and m.photo_id in ^photo_ids,
+      select: m.photo_id
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  @doc "How many of these photos each collection has, by collection id."
+  def counts(photo_ids) do
+    from(m in Item,
+      where: m.photo_id in ^photo_ids,
+      group_by: m.collection_id,
+      select: {m.collection_id, count(m.id)}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
 
   @doc "Whether the photo is wider than it's tall."
   def landscape?(%Item{photo: photo}) do

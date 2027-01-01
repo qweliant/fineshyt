@@ -27,6 +27,7 @@ defmodule Orchestrator.Application do
       {Finch, name: Orchestrator.Finch},
       {Task.Supervisor, name: Orchestrator.TaskSupervisor},
       Orchestrator.Originals,
+      Orchestrator.OriginalsFinder,
 
       # Before Oban, so recovered jobs aren't confused with newly started ones
       %{id: :rescue_jobs, start: {__MODULE__, :rescue_interrupted_jobs, []}},

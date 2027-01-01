@@ -18,34 +18,73 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     collection
   end
 
-  test "pick photos in the gallery, in one collection or several", %{conn: conn} do
+  test "add to collections from a photo or a selection", %{conn: conn} do
     [rose, lily, tulip] = Enum.map(~w(rose lily tulip), &photo/1)
     {:ok, view, _} = live(conn, "/gallery?project=Flowers")
+    create = &(view |> form("#collect-form", &1) |> render_submit())
+    toggle = &(view |> element("#collect button[phx-value-id='#{&1.id}']") |> render_click())
 
-    pick = fn photos, name ->
-      for p <- photos, do: render_click(view, "toggle_select", %{"id" => "#{p.id}"})
-      view |> form("#collect-form", %{"name" => name}) |> render_submit()
-    end
+    # One photo, into a new collection.
+    view |> element("#photo-#{rose.id} button", "+ Collection") |> render_click()
+    assert create.(%{"name" => " "}) =~ "Give it a name."
+    create.(%{"name" => "Orange flowers", "type" => "print"})
+    assert render(view) =~ "Added to your new collection “Orange flowers”."
+    refute has_element?(view, "#collect")
+    assert [%{type: :print} = orange] = Collections.list()
 
-    assert pick.([rose], "  ") =~ "Type a name"
-    render_click(view, "clear_selection")
-    assert pick.([rose, lily], "Orange flowers") =~ "Added 2 photos to “Orange flowers”"
-    # Capitals don't make another one, and a photo isn't added twice.
-    html = pick.([lily, tulip], "orange FLOWERS")
-    assert html =~ "Added 1 photo to “Orange flowers”. 1 already there."
-    pick.([rose], "For the blog")
+    # A selection, into that one. It's in when all of them are.
+    for p <- [rose, lily], do: render_click(view, "toggle_select", %{"id" => "#{p.id}"})
+    view |> element("button", "Add to collection") |> render_click()
+    assert render(view) =~ "has 1 of them"
+    toggle.(orange)
+    assert has_element?(view, "#collect button[aria-pressed=true]", "Orange flowers")
+    view |> element("#collect button", "Done") |> render_click()
+    refute render(view) =~ "2 selected"
 
-    assert [%{count: 1}, %{count: 3, projects: ["Flowers"]}] = Collections.list_with_covers()
-    # They're still in their project.
+    # In the full view, where typing a name mustn't reject the photo.
+    render_click(view, "open_photo", %{"id" => "#{tulip.id}"})
+    view |> element("#photo-viewer button", "Add to collection") |> render_click()
+    render_keydown(view, "viewer_key", %{"key" => "x"})
+    assert Photos.get_photo!(tulip.id).curation_status != "rejected"
+    toggle.(orange)
+    toggle.(orange)
+    view |> element("#collect button", "Done") |> render_click()
+
+    assert [%{count: 2, projects: ["Flowers"]}] = Collections.list_with_covers()
     assert Photos.count_photos(project: "Flowers") == 3
 
-    # Narrow the gallery to one, and take a photo out.
-    [_, orange] = Collections.list()
+    # Narrow the gallery to it, and take a photo out.
     html = render_click(view, "set_collection_filter", %{"collection" => "#{orange.id}"})
-    assert html =~ "3 photos"
-    render_click(view, "toggle_select", %{"id" => "#{tulip.id}"})
-    assert render_click(view, "bulk_take_out") =~ "2 photos"
-    assert has_element?(view, ~s(a[href="/collections/#{orange.id}?export=1"]))
+    assert html =~ "2 photos"
+    render_click(view, "toggle_select", %{"id" => "#{lily.id}"})
+    assert render_click(view, "bulk_take_out") =~ "1 photo"
+  end
+
+  test "add photos from the collection's page", %{conn: conn} do
+    [rose, lily] = Enum.map(~w(rose lily), &photo/1)
+    set = collection("Early", [rose])
+    {:ok, view, _} = live(conn, "/collections/#{set.id}")
+
+    {:ok, view, html} =
+      view |> element("a", "Add photos") |> render_click() |> follow_redirect(conn)
+
+    assert html =~ "Adding to “Early”."
+    assert has_element?(view, "#photo-#{rose.id} button[disabled]", "Already in it")
+    # A click chooses the photo instead of opening it.
+    view |> element("#photo-#{lily.id} button[aria-label^=Choose]") |> render_click()
+    view |> element("#adding button", "Add (1)") |> render_click()
+    assert render(view) =~ "Added 1 photo to “Early”."
+    assert length(Collections.items(set)) == 2
+
+    # Or photos first, and the name after.
+    {:ok, view, _} = live(conn, "/gallery?add_to=new")
+    render_click(view, "select_all")
+    view |> element("#adding button", "Next (2)") |> render_click()
+    view |> form("#collect-form", %{"name" => "Later", "type" => "book"}) |> render_submit()
+    {path, _} = assert_redirect(view)
+    {:ok, _, html} = live(conn, path)
+    assert html =~ "Later"
+    assert html =~ "Book or zine"
   end
 
   test "create, describe, rename and delete", %{conn: conn} do
@@ -86,28 +125,6 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     {:ok, _, html} = live(conn, "/projects?p=Flowers")
     assert html =~ "/collections/#{early.id}"
     assert {:error, {:live_redirect, %{to: "/collections"}}} = live(conn, "/collections/999999")
-  end
-
-  @tag :tmp_dir
-  test "exports only its own photos", %{conn: conn, tmp_dir: dir} do
-    [camera, out] = for name <- ~w(camera out), do: Path.join(dir, name)
-    Enum.each([camera, out], &File.mkdir_p!/1)
-
-    [a, _] =
-      for name <- ~w(a b) do
-        path = Path.join(camera, name <> ".tif")
-        File.write!(path, name)
-        photo(name, %{source_path: path})
-      end
-
-    prints = collection("Prints", [a])
-    Originals.subscribe()
-    {:ok, view, _} = live(conn, "/collections/#{prints.id}?export=1")
-    view |> form("#export-form") |> render_submit(%{"folder" => out})
-    assert_receive {:originals, %{state: :done, name: "Prints"}}, 2_000
-    assert render(view) =~ "Finished exporting “Prints”"
-    refute has_element?(view, "#export-form")
-    assert File.ls!(out) == ["a.tif"]
   end
 
   describe "types" do
@@ -199,24 +216,45 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
       change.(%{"size" => "5x7", "frame" => "none", "copies" => "1"})
       assert render(view) =~ "4 prints"
 
+      # A photo with its own size still follows the collection in the rest.
+      render_click(view, "pick", %{"id" => ""})
+      change.(%{"paper" => "glossy"})
+
       Originals.subscribe()
       render_click(view, "toggle_export")
-      assert render(view) =~ "An order sheet goes with them."
+      assert render(view) =~ "Comes with a spreadsheet"
       view |> form("#export-form") |> render_submit(%{"folder" => out})
       assert_receive {:originals, %{state: :done, failed: []}}, 2_000
 
-      assert File.read!(Path.join(out, "Hall way order.csv")) ==
+      out = Path.join(out, "Hall way")
+
+      assert File.read!(Path.join(out, "order.csv")) ==
                "\uFEFFFile,Copies,Size,Fit,Paper,Frame,Mat\r\n" <>
-                 "a.tif,3,16 × 24 in,Fill the paper,Matte,Oak,2 in mat\r\n" <>
-                 ~s("b, two.tif",1,5 × 7 in,Fill the paper,Matte,No frame,2 in mat\r\n)
+                 "a.tif,3,16 × 24 in,Fill the paper,Glossy,Oak,2 in mat\r\n" <>
+                 ~s("b, two.tif",1,5 × 7 in,Fill the paper,Glossy,No frame,2 in mat\r\n)
 
       # Back to the same as the rest.
+      render_click(view, "pick", %{"id" => "#{second.id}"})
       render_click(view, "print_like_rest")
       assert render(view) =~ "6 prints"
       render_click(view, "toggle_export")
       view |> form("#export-form") |> render_submit(%{"folder" => out})
       assert_receive {:originals, %{state: :done, copied: 0}}, 2_000
-      assert "Hall way order (2).csv" in File.ls!(out)
+      assert "order (2).csv" in File.ls!(out)
+    end
+
+    test "each type starts with its own export choices, until you change them", %{conn: conn} do
+      set = collection("Show", [photo("a")])
+      assert %{files: :originals, numbered: false} = Collections.export(set)
+      {:ok, set} = Collections.update(set, %{type: :portfolio})
+      assert %{files: :jpegs, numbered: true} = Collections.export(set)
+
+      {:ok, view, _} = live(conn, "/collections/#{set.id}?export=1")
+      view |> form("#export-form", %{"export" => %{"files" => "originals"}}) |> render_change()
+      set = Collections.get(set.id)
+      assert %{files: :originals, numbered: true} = Collections.export(set)
+      {:ok, set} = Collections.update(set, %{type: :set})
+      assert %{files: :originals} = Collections.export(set)
     end
   end
 end

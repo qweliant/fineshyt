@@ -4,13 +4,15 @@ defmodule Orchestrator.Collections.Collection do
   use Ecto.Schema
   import Ecto.Changeset
 
-  alias Orchestrator.Collections.{Item, Print, Type}
+  alias Orchestrator.Collections.{Export, Item, Print, Type}
 
   schema "collections" do
     field :name, :string
     field :note, :string
     field :type, Ecto.Enum, values: Type.ids(), default: :set
-    embeds_one :print, Print, on_replace: :update
+    # What it decides itself. See `Orchestrator.Facet`.
+    embeds_one :print, Print, on_replace: :delete
+    embeds_one :export, Export, on_replace: :delete
     has_many :items, Item
     timestamps()
   end

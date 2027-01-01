@@ -1,5 +1,7 @@
 defmodule Orchestrator.Collections.Print do
-  @moduledoc "How to print and frame a photo."
+  @moduledoc "The facet for how to print and frame a photo."
+
+  @behaviour Orchestrator.Facet
 
   use Ecto.Schema
   import Ecto.Changeset
@@ -29,18 +31,21 @@ defmodule Orchestrator.Collections.Print do
 
   @primary_key false
   embedded_schema do
-    field :size, Ecto.Enum, values: Keyword.keys(@sizes), default: :"8x12"
-    field :fit, Ecto.Enum, values: Keyword.keys(@fits), default: :fill
-    field :paper, Ecto.Enum, values: Keyword.keys(@papers), default: :matte
-    field :frame, Ecto.Enum, values: Keyword.keys(@frames), default: :black
-    field :mat, :integer, default: 2
-    field :copies, :integer, default: 1
+    field :size, Ecto.Enum, values: Keyword.keys(@sizes)
+    field :fit, Ecto.Enum, values: Keyword.keys(@fits)
+    field :paper, Ecto.Enum, values: Keyword.keys(@papers)
+    field :frame, Ecto.Enum, values: Keyword.keys(@frames)
+    field :mat, :integer
+    field :copies, :integer
   end
 
+  @impl Orchestrator.Facet
+  def root, do: %{size: :"8x12", fit: :fill, paper: :matte, frame: :black, mat: 2, copies: 1}
+
+  @impl Orchestrator.Facet
   def changeset(print, attrs) do
     print
     |> cast(attrs, [:size, :fit, :paper, :frame, :mat, :copies])
-    |> validate_required([:size, :fit, :paper, :frame, :mat, :copies])
     |> validate_inclusion(:mat, @mats)
     |> validate_number(:copies, greater_than: 0, less_than: 1000)
   end
