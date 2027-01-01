@@ -35,6 +35,8 @@ jobs:
             orchestrator/deps
             orchestrator/_build/test
           key: tests-${{ runner.os }}-otp28.0-ex1.19.5-${{ hashFiles('orchestrator/mix.lock') }}
+      # cwebp, for the blog export's tests.
+      - run: sudo apt-get update -q && sudo apt-get install -yq webp
       - run: mix do local.hex --force + local.rebar --force
       - run: mix deps.get --check-locked
       - run: mix compile --warnings-as-errors
