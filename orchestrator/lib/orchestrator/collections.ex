@@ -6,18 +6,14 @@ defmodule Orchestrator.Collections do
   selection made for some reason, and a photo can be in many: "Orange flowers"
   to print, "Early work" for a portfolio, a few to edit.
 
-  There are deliberately no kinds of collection. Exporting, printing or
-  publishing are things to do with any of them, so each is built once, and a
-  collection's reason can change or be one we never thought of.
+  What a collection is for is its type: see `Orchestrator.Collections.Type`.
   """
 
   import Ecto.Query
 
-  alias Orchestrator.Collections.Collection
+  alias Orchestrator.Collections.{Collection, Item, Print}
   alias Orchestrator.Photos.Photo
-  alias Orchestrator.{Photos, Repo}
-
-  @members "collection_photos"
+  alias Orchestrator.{Jpeg, Photos, Repo}
 
   @doc "All collections by name, without counts."
   def list, do: Repo.all(from c in Collection, order_by: fragment("lower(?)", c.name))
@@ -30,7 +26,7 @@ defmodule Orchestrator.Collections do
     members =
       Repo.all(
         from [p, m] in visible(),
-          order_by: m.id,
+          order_by: [m.position, m.id],
           select: {m.collection_id, p.url, p.project}
       )
       |> Enum.group_by(&elem(&1, 0))
@@ -73,32 +69,92 @@ defmodule Orchestrator.Collections do
 
   @doc "Add photos in the order given. Returns how many weren't there yet."
   def add(%Collection{id: id}, photo_ids) do
-    rows = for photo_id <- photo_ids, do: %{collection_id: id, photo_id: photo_id}
-    {added, _} = Repo.insert_all(@members, rows, on_conflict: :nothing)
+    last = Repo.one(from m in Item, where: m.collection_id == ^id, select: max(m.position)) || 0
+
+    rows =
+      for {photo_id, n} <- Enum.with_index(photo_ids, 1),
+          do: %{collection_id: id, photo_id: photo_id, position: last + n}
+
+    {added, _} = Repo.insert_all(Item, rows, on_conflict: :nothing)
     added
   end
 
   @doc "Take photos out. They stay in their projects and the library."
   def remove(%Collection{id: id}, photo_ids) do
-    query = from m in @members, where: m.collection_id == ^id and m.photo_id in ^photo_ids
+    query = from m in Item, where: m.collection_id == ^id and m.photo_id in ^photo_ids
     {removed, _} = Repo.delete_all(query)
     removed
   end
 
-  @doc "The photos, in the order they were added, without the rejected ones."
-  def photos(%Collection{id: id}) do
+  @doc "Its photos that aren't rejected, in order, as `Item`s with `:photo` loaded."
+  def items(%Collection{id: id}) do
+    # Not the embedding, which is large and only used for scoring.
+    fields = [:id, :url, :file_path, :source_path, :subject, :project, :user_rating]
+
     Repo.all(
       from [p, m] in visible(),
         where: m.collection_id == ^id,
-        order_by: m.id,
-        # Not the embedding, which is large and only used for scoring.
-        select: struct(p, [:id, :url, :subject, :project, :user_rating])
+        order_by: [m.position, m.id],
+        select: {m, struct(p, ^fields)}
     )
+    |> Enum.map(fn {item, photo} -> %{item | photo: photo} end)
+  end
+
+  def update_item(%Item{} = item, attrs), do: item |> Item.changeset(attrs) |> Repo.update()
+
+  @doc "Move a photo one place earlier (`-1`) or later (`1`) in `items/1`."
+  def move(%Collection{} = collection, item_id, step) when step in [-1, 1] do
+    ids = collection |> items() |> Enum.map(& &1.id)
+
+    with from when is_integer(from) <- Enum.find_index(ids, &(&1 == item_id)),
+         true <- (from + step) in 0..(length(ids) - 1) do
+      order = ids |> List.delete_at(from) |> List.insert_at(from + step, item_id)
+
+      Repo.transaction(fn ->
+        for {id, n} <- Enum.with_index(order, 1) do
+          Repo.update_all(from(m in Item, where: m.id == ^id and m.position != ^n),
+            set: [position: n]
+          )
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  @doc "How a photo is printed: its own way, or the collection's."
+  def print(%Collection{} = collection, item \\ nil),
+    do: (item && item.print) || collection.print || %Print{}
+
+  @doc "Change how the whole collection is printed, or one photo if given its item."
+  def set_print(%Collection{} = collection, nil, attrs) do
+    save_print(collection, print(collection), attrs)
+  end
+
+  def set_print(%Collection{} = collection, %Item{} = item, attrs) do
+    save_print(item, print(collection, item), attrs)
+  end
+
+  defp save_print(owner, current, attrs) do
+    with {:ok, print} <- current |> Print.changeset(attrs) |> Ecto.Changeset.apply_action(:update) do
+      owner |> Ecto.Changeset.change(print: Map.from_struct(print)) |> Repo.update()
+    end
+  end
+
+  @doc "Print a photo like the rest of its collection again."
+  def clear_print(%Item{} = item), do: item |> Ecto.Changeset.change(print: nil) |> Repo.update()
+
+  @doc "Whether the photo is wider than it's tall."
+  def landscape?(%Item{photo: photo}) do
+    case Jpeg.size(photo.file_path) do
+      {width, height} -> width > height
+      nil -> false
+    end
   end
 
   defp visible do
     from p in Photo,
-      join: m in @members,
+      join: m in Item,
       on: m.photo_id == p.id,
       where: p.curation_status in ^Photos.usable_statuses()
   end

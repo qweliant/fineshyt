@@ -3,12 +3,15 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   use OrchestratorWeb, :live_view
 
+  import OrchestratorWeb.CollectionTools
+
   alias Orchestrator.{Collections, Originals}
+  alias Orchestrator.Collections.{OrderSheet, Print, Type}
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     if connected?(socket), do: Originals.subscribe()
-    {:ok, assign(socket, export: Originals.status(), error: nil, editing: false)}
+    {:ok, assign(socket, export: Originals.status(), error: nil, editing: false, picked: nil)}
   end
 
   @impl Phoenix.LiveView
@@ -20,10 +23,11 @@ defmodule OrchestratorWeb.CollectionsLive do
          page_title: collection.name,
          collection: collection,
          editing: false,
+         picked: nil,
          error: nil,
          export_open: params["export"] == "1"
        )
-       |> load_photos()}
+       |> load_items()}
     else
       _ ->
         {:noreply,
@@ -44,8 +48,8 @@ defmodule OrchestratorWeb.CollectionsLive do
   end
 
   @impl Phoenix.LiveView
-  def handle_event("create", %{"name" => name}, socket) do
-    case Collections.create(%{name: name}) do
+  def handle_event("create", params, socket) do
+    case Collections.create(Map.take(params, ["name", "type"])) do
       {:ok, collection} ->
         {:noreply, push_navigate(socket, to: ~p"/collections/#{collection.id}")}
 
@@ -58,15 +62,18 @@ defmodule OrchestratorWeb.CollectionsLive do
     do: {:noreply, socket |> update(:editing, &(not &1)) |> assign(:error, nil)}
 
   def handle_event("save", params, socket) do
-    case Collections.update(socket.assigns.collection, Map.take(params, ["name", "note"])) do
+    case Collections.update(socket.assigns.collection, Map.take(params, ["name", "note", "type"])) do
       {:ok, collection} ->
         {:noreply,
-         assign(socket,
+         socket
+         |> assign(
            collection: collection,
            page_title: collection.name,
            editing: false,
+           picked: nil,
            error: nil
-         )}
+         )
+         |> load_items()}
 
       {:error, changeset} ->
         {:noreply, assign(socket, :error, message(changeset))}
@@ -84,7 +91,49 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   def handle_event("remove", %{"id" => id}, socket) do
     Collections.remove(socket.assigns.collection, [String.to_integer(id)])
-    {:noreply, load_photos(socket)}
+    {:noreply, socket |> assign(:picked, nil) |> load_items()}
+  end
+
+  def handle_event("pick", %{"id" => id}, socket) do
+    item = find(socket, id)
+    picked = if item && item.id != socket.assigns.picked, do: item.id
+    {:noreply, assign(socket, :picked, picked)}
+  end
+
+  def handle_event("print", %{"print" => attrs}, socket) do
+    %{collection: collection, picked: picked} = socket.assigns
+
+    case Collections.set_print(collection, picked && find(socket, picked), attrs) do
+      {:ok, %Collections.Collection{} = collection} ->
+        {:noreply, socket |> assign(:collection, collection) |> load_items()}
+
+      {:ok, _item} ->
+        {:noreply, load_items(socket)}
+
+      # Halfway through typing a number.
+      {:error, _} ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("print_like_rest", _params, socket) do
+    if item = find(socket, socket.assigns.picked), do: Collections.clear_print(item)
+    {:noreply, load_items(socket)}
+  end
+
+  def handle_event("move", %{"id" => id, "step" => step}, socket) when step in ["-1", "1"] do
+    Collections.move(socket.assigns.collection, String.to_integer(id), String.to_integer(step))
+    {:noreply, load_items(socket)}
+  end
+
+  def handle_event("toggle_done", %{"id" => id}, socket) do
+    if item = find(socket, id), do: Collections.update_item(item, %{done: !item.done})
+    {:noreply, load_items(socket)}
+  end
+
+  def handle_event("caption", %{"item" => id, "caption" => caption}, socket) do
+    if item = find(socket, id), do: Collections.update_item(item, %{caption: caption})
+    {:noreply, load_items(socket)}
   end
 
   def handle_event("toggle_export", _params, socket),
@@ -95,8 +144,30 @@ defmodule OrchestratorWeb.CollectionsLive do
   def handle_info(:export_started, socket), do: {:noreply, assign(socket, :export_open, false)}
   def handle_info(_, socket), do: {:noreply, socket}
 
-  defp load_photos(socket),
-    do: assign(socket, :photos, Collections.photos(socket.assigns.collection))
+  defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
+
+  defp load_items(socket) do
+    collection = socket.assigns.collection
+    type = Type.get(collection.type)
+    items = Collections.items(collection)
+
+    # Reading each photo's shape takes a moment, so only when it's drawn framed.
+    wide =
+      if Type.tool?(type, :frame),
+        do: for(item <- items, Collections.landscape?(item), into: MapSet.new(), do: item.id),
+        else: MapSet.new()
+
+    assign(socket, type: type, items: items, wide: wide)
+  end
+
+  # Worked out when the export starts, so the export needs nothing from here.
+  defp sheet(%{type: type, collection: collection, items: items}) do
+    if Type.tool?(type, :frame) do
+      prints = Enum.map(items, &{&1.photo.source_path, Collections.print(collection, &1)})
+      name = String.replace(collection.name, ~r/[^\p{L}\p{N} _-]+/u, " ") |> String.trim()
+      {String.trim("#{name} order") <> ".csv", &OrderSheet.build(prints, &1)}
+    end
+  end
 
   defp message(%{errors: [{_, {message, _}} | _]}), do: message
 
@@ -127,7 +198,7 @@ defmodule OrchestratorWeb.CollectionsLive do
         </p>
       </div>
       <form id="new-collection" phx-submit="create" class="font-sans text-sm">
-        <div class="flex gap-3">
+        <div class="flex flex-wrap gap-3">
           <input
             type="text"
             name="name"
@@ -137,6 +208,13 @@ defmodule OrchestratorWeb.CollectionsLive do
             maxlength="100"
             class="min-w-0 rounded-full border border-line bg-white px-5 py-3 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
           />
+          <select
+            name="type"
+            aria-label="What it's for"
+            class="rounded-full border border-line bg-white py-3 pr-9 pl-5 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
+          >
+            <option :for={type <- Type.all()} value={type.id}>{type.name}</option>
+          </select>
           <button
             type="submit"
             class="rounded-full bg-kitty px-6 py-3 font-semibold transition hover:brightness-95"
@@ -174,7 +252,9 @@ defmodule OrchestratorWeb.CollectionsLive do
         </div>
         <h2 class="break-words text-xl font-bold tracking-tight">{entry.collection.name}</h2>
         <p class="mt-1 font-sans text-sm text-ink-soft">
-          {photos(entry.count)}<span :if={entry.projects != []}>
+          <span :if={entry.collection.type != :set}>{Type.get(entry.collection.type).name} · </span>{photos(
+            entry.count
+          )}<span :if={entry.projects != []}>
             from {Enum.join(entry.projects, ", ")}</span>
         </p>
       </.link>
@@ -207,9 +287,30 @@ defmodule OrchestratorWeb.CollectionsLive do
           name="note"
           rows="3"
           aria-label="Note"
-          placeholder="What's it for? (optional)"
+          placeholder="Note (optional)"
           class="w-full rounded-2xl border border-line bg-white px-5 py-4 focus:border-kitty focus:outline-none focus:ring-2 focus:ring-kitty-soft"
         >{@collection.note}</textarea>
+        <fieldset>
+          <legend class="mb-2 font-semibold">What's it for?</legend>
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label
+              :for={type <- Type.all()}
+              class="flex cursor-pointer gap-3 rounded-2xl border border-line bg-white px-4 py-3 has-checked:border-kitty has-checked:bg-kitty-soft"
+            >
+              <input
+                type="radio"
+                name="type"
+                value={type.id}
+                checked={type.id == @collection.type}
+                class="mt-0.5 accent-ink"
+              />
+              <span>
+                <b class="block">{type.name}</b>
+                <span class="text-xs text-ink-soft">{type.about}</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
         <p :if={@error} role="alert" class="text-[#a3324f]">{@error}</p>
         <div class="flex flex-wrap gap-3">
           <button type="submit" class="rounded-full bg-kitty px-6 py-3 font-semibold">Save</button>
@@ -237,19 +338,20 @@ defmodule OrchestratorWeb.CollectionsLive do
           {@collection.note}
         </p>
         <p class="mt-2 font-sans text-sm text-ink-soft">
-          {photos(length(@photos))} ·
+          <b :if={@type.id != :set} class="text-ink">{@type.name} ·</b>
+          {summary(assigns)} ·
           <.link navigate={~p"/gallery?collection=#{@collection.id}"} class="underline hover:text-ink">
             open in gallery
           </.link>
           ·
           <button type="button" phx-click="edit" class="underline hover:text-ink">
-            edit name and note
+            edit
           </button>
         </p>
       </div>
 
       <button
-        :if={@photos != [] and !@editing}
+        :if={@items != [] and !@editing}
         type="button"
         phx-click="toggle_export"
         aria-expanded={to_string(@export_open)}
@@ -265,41 +367,125 @@ defmodule OrchestratorWeb.CollectionsLive do
       name={@collection.name}
       scope={[collection: @collection.id]}
       export={@export}
-      open={@export_open and @photos != []}
+      open={@export_open and @items != []}
+      sheet={sheet(assigns)}
     />
 
-    <p :if={@photos == []} class="py-24 text-center font-sans text-sm text-ink-soft">
+    <p :if={@items == []} class="py-24 text-center font-sans text-sm text-ink-soft">
       Nothing here yet. Select photos in the
       <.link navigate={~p"/gallery"} class="underline">gallery</.link>
       and add them to “{@collection.name}”.
     </p>
 
-    <div class="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4">
+    <%= cond do %>
+      <% @items == [] -> %>
+      <% :frame in @type.tools -> %>
+        <.framed_photos {assigns} />
+      <% true -> %>
+        <.plain_photos {assigns} />
+    <% end %>
+    """
+  end
+
+  defp summary(%{type: type, items: items} = assigns) do
+    done = "#{Enum.count(items, & &1.done)} #{String.downcase(type.done)}"
+
+    [
+      photos(length(items)),
+      Type.tool?(type, :checklist) && done,
+      Type.tool?(type, :frame) && copies(assigns)
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join(", ")
+  end
+
+  defp copies(%{items: items, collection: collection}) do
+    case items |> Enum.map(&Collections.print(collection, &1).copies) |> Enum.sum() do
+      1 -> "1 print"
+      n -> "#{n} prints"
+    end
+  end
+
+  defp framed_photos(assigns) do
+    prints =
+      Map.new(assigns.items, fn item ->
+        {item.id, {Collections.print(assigns.collection, item), item.id in assigns.wide}}
+      end)
+
+    item = Enum.find(assigns.items, &(&1.id == assigns.picked))
+    assigns = assign(assigns, prints: prints, scale: scale(Map.values(prints)) * 1.0, item: item)
+
+    ~H"""
+    <.print_form print={Collections.print(@collection, @item)} item={@item} />
+    <div class="flex flex-wrap items-center justify-center gap-x-10 gap-y-12 rounded-3xl bg-[#ece7e2] p-8 md:p-12">
       <figure
-        :for={photo <- @photos}
-        id={"photo-#{photo.id}"}
-        class="group relative aspect-square overflow-hidden rounded-xl bg-gray-100"
+        :for={{item, n} <- Enum.with_index(@items, 1)}
+        id={"photo-#{item.photo.id}"}
+        class={if :caption in @type.tools, do: "w-80", else: "min-w-44 max-w-full"}
       >
-        <img
-          src={photo.url}
-          alt={photo.subject || "Photo"}
-          loading="lazy"
-          class="h-full w-full object-cover"
-        />
-        <span
-          :if={photo.user_rating}
-          class="absolute top-2 left-2 rounded-full bg-white/90 px-2.5 py-1 font-sans text-xs"
-        >
-          {String.duplicate("★", photo.user_rating)}
-        </span>
+        <% {print, landscape} = @prints[item.id] %>
         <button
           type="button"
-          phx-click="remove"
-          phx-value-id={photo.id}
-          class="absolute top-2 right-2 rounded-full bg-white/90 px-3 py-1 font-sans text-xs opacity-0 transition-opacity focus:opacity-100 group-hover:opacity-100"
+          phx-click="pick"
+          phx-value-id={item.id}
+          aria-pressed={to_string(@picked == item.id)}
+          title="Change just this one"
+          class={[
+            "mx-auto block cursor-pointer rounded-sm outline-offset-8",
+            @picked == item.id && "outline-3 outline-kitty"
+          ]}
         >
-          Take out
+          <.framed photo={item.photo} print={print} landscape={landscape} scale={@scale} />
         </button>
+        <figcaption class="mt-4 text-center font-sans text-xs text-ink-soft">
+          {Print.size_name(print.size)}<span :if={print.copies > 1}> × {print.copies} copies</span>
+        </figcaption>
+        <.controls item={item} type={@type} first={n == 1} last={n == length(@items)} />
+      </figure>
+    </div>
+    <p class="mt-3 font-sans text-sm text-ink-soft">Sizes are to scale with each other.</p>
+    """
+  end
+
+  defp plain_photos(assigns) do
+    ~H"""
+    <div class={
+      if :pages in @type.tools,
+        do: "mx-auto grid max-w-4xl grid-cols-2 gap-y-10",
+        else: "grid grid-cols-2 gap-x-4 gap-y-8 md:grid-cols-3 lg:grid-cols-4"
+    }>
+      <%!-- A book opens on a right-hand page. --%>
+      <div :if={:pages in @type.tools}></div>
+      <figure
+        :for={{item, n} <- Enum.with_index(@items, 1)}
+        id={"photo-#{item.photo.id}"}
+        class={:pages in @type.tools && "border border-line bg-white p-4 md:p-6"}
+      >
+        <div class={[
+          "relative overflow-hidden",
+          if(:pages in @type.tools, do: "aspect-[4/5]", else: "aspect-square rounded-xl bg-gray-100")
+        ]}>
+          <img
+            src={item.photo.url}
+            alt={item.photo.subject || "Photo"}
+            loading="lazy"
+            class={[
+              "h-full w-full",
+              if(:pages in @type.tools, do: "object-contain", else: "object-cover"),
+              :checklist in @type.tools && item.done && "opacity-40"
+            ]}
+          />
+          <span
+            :if={item.photo.user_rating && :pages not in @type.tools}
+            class="absolute top-2 left-2 rounded-full bg-white/90 px-2.5 py-1 font-sans text-xs"
+          >
+            {String.duplicate("★", item.photo.user_rating)}
+          </span>
+        </div>
+        <p :if={:pages in @type.tools} class="mt-2 text-center font-sans text-xs text-ink-soft">
+          {n}
+        </p>
+        <.controls item={item} type={@type} first={n == 1} last={n == length(@items)} />
       </figure>
     </div>
     """

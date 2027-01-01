@@ -3,6 +3,7 @@ defmodule OrchestratorWeb.ExportPanel do
   Exporting originals, for the pages that show a set of photos.
 
   The page gives `:name` and `:scope` for `Orchestrator.Originals.start/4`,
+  and maybe a `:sheet`,
   keeps `:export` up to date from its messages, and shows the form with
   `:open`. It gets `:export_started` when the form is done with.
   """
@@ -35,7 +36,12 @@ defmodule OrchestratorWeb.ExportPanel do
     %{form: form, name: name, scope: scope} = socket.assigns
     stars = if form["stars"] == "4", do: "4"
 
-    case Originals.start(name, [stars: stars] ++ scope, String.trim(form["folder"])) do
+    case Originals.start(
+           name,
+           [stars: stars] ++ scope,
+           String.trim(form["folder"]),
+           socket.assigns[:sheet]
+         ) do
       :ok ->
         send(self(), :export_started)
         {:noreply, assign(socket, :error, nil)}
@@ -94,6 +100,7 @@ defmodule OrchestratorWeb.ExportPanel do
         <p>
           Copies the full-quality files from your camera to a folder, ready to edit or print.
           Your originals stay where they are.
+          <span :if={assigns[:sheet]}>An order sheet goes with them.</span>
         </p>
 
         <fieldset class="mt-5 flex flex-wrap gap-x-6 gap-y-2">

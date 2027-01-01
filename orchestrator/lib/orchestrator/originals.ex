@@ -36,14 +36,18 @@ defmodule Orchestrator.Originals do
   @doc """
   Start copying the photos that `scope` selects, which is as in
   `Photos.list_photos/1`. `name` is what to call them on screen.
+
+  `sheet` is an optional `{file name, function}` to write a text file next to
+  the photos at the end. The function gets a map of each original's path to the
+  name it has in the folder.
   """
-  def start(name, scope, folder, server \\ __MODULE__) do
+  def start(name, scope, folder, sheet \\ nil, server \\ __MODULE__) do
     photos = Photos.list_originals(scope)
 
     cond do
       Path.type(folder) != :absolute or not File.dir?(folder) -> {:error, :no_folder}
       photos == [] -> {:error, :no_photos}
-      true -> GenServer.call(server, {:start, name, Path.expand(folder), photos})
+      true -> GenServer.call(server, {:start, name, Path.expand(folder), photos, sheet})
     end
   end
 
@@ -55,10 +59,10 @@ defmodule Orchestrator.Originals do
   @impl GenServer
   def handle_call(:status, _from, state), do: {:reply, state.export, state}
 
-  def handle_call({:start, _, _, _}, _from, %{task: %Task{}} = state),
+  def handle_call({:start, _, _, _, _}, _from, %{task: %Task{}} = state),
     do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:start, name, folder, photos}, _from, state) do
+  def handle_call({:start, name, folder, photos, sheet}, _from, state) do
     export = %{
       name: name,
       folder: folder,
@@ -74,7 +78,7 @@ defmodule Orchestrator.Originals do
 
     task =
       Task.Supervisor.async_nolink(Orchestrator.TaskSupervisor, fn ->
-        copy_all(photos, folder, &send(server, {:copied, &1, &2}))
+        copy_all(photos, folder, sheet, &send(server, {:copied, &1, &2}))
       end)
 
     {:reply, :ok, update(%{state | task: task}, export)}
@@ -122,17 +126,43 @@ defmodule Orchestrator.Originals do
 
   # ── copying ───────────────────────────────────────────────────────────────
 
-  defp copy_all(photos, folder, report) do
-    Enum.reduce_while(photos, :done, fn {name, source}, _ ->
-      case copy_photo(source, folder) do
-        {:error, :enospc} ->
-          {:halt, :full}
+  defp copy_all(photos, folder, sheet, report) do
+    {state, files} =
+      Enum.reduce_while(photos, {:done, %{}}, fn {name, source}, {_, files} ->
+        case copy_photo(source, folder) do
+          {:error, :enospc} ->
+            {:halt, {:full, files}}
 
-        result ->
-          report.(name, result)
-          {:cont, :done}
+          {result, target} when result in [:copied, :already_there] ->
+            report.(name, result)
+            {:cont, {:done, Map.put(files, source, Path.basename(target))}}
+
+          problem ->
+            report.(name, problem)
+            {:cont, {:done, files}}
+        end
+      end)
+
+    with {name, build} <- sheet, true <- files != %{} do
+      case write_sheet(Path.join(folder, name), build.(files)) do
+        :ok -> state
+        {:error, :enospc} -> :full
+        {:error, reason} -> report.(name, {:error, reason}) && state
       end
-    end)
+    else
+      _ -> state
+    end
+  end
+
+  # Like the photos: an earlier one may have been written on, so it stays.
+  defp write_sheet(path, text, n \\ 1) do
+    target = numbered(path, n)
+
+    case File.read(target) do
+      {:ok, ^text} -> :ok
+      {:error, :enoent} -> File.write(target, text, [:exclusive])
+      _ -> write_sheet(path, text, n + 1)
+    end
   end
 
   defp copy_photo(nil, _folder), do: :missing
@@ -144,7 +174,7 @@ defmodule Orchestrator.Originals do
 
         with :ok <- if(result == :new, do: copy(source, target, stat), else: :ok),
              :ok <- copy_sidecar(source, target),
-             do: if(result == :new, do: :copied, else: :already_there)
+             do: {if(result == :new, do: :copied, else: :already_there), target}
 
       {:error, reason} when reason not in [:enoent, :enotdir] ->
         {:error, reason}
@@ -170,8 +200,7 @@ defmodule Orchestrator.Originals do
 
   # `photo.tif`, or `photo (2).tif` if that's a different photo, and so on.
   defp free_name(path, stat, n \\ 1) do
-    root = Path.rootname(path)
-    target = if n == 1, do: path, else: "#{root} (#{n})#{Path.extname(path)}"
+    target = numbered(path, n)
 
     case File.stat(target, time: :posix) do
       {:error, _} ->
@@ -182,6 +211,9 @@ defmodule Orchestrator.Originals do
         if same?, do: {:already_there, target}, else: free_name(path, stat, n + 1)
     end
   end
+
+  defp numbered(path, 1), do: path
+  defp numbered(path, n), do: "#{Path.rootname(path)} (#{n})#{Path.extname(path)}"
 
   # Not `File.cp/2`: it would copy "read-only" too, and these are for editing.
   defp copy(source, target, stat) do
