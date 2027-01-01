@@ -137,7 +137,7 @@ Elixir ↔ Python, HTTP + JSON, all POST:
 
 Errors are funneled through a structured payload — `{op, error_type, message, context, upstream?}` — with `openai.APIError` unwrapped so upstream status codes (404 / 413 / 429 / 503) survive the hop. The Elixir side parses the body in `AiCurationWorker.format_api_error/1`, records it in `error_logs`, and decides whether to retry.
 
-**User ↔ Orchestrator:** Phoenix LiveView at `/` (single-upload), `/gallery` (archive / rate / filter / chef's-pick / burst keep-reject / project assignment / export), and `/logs` (live error stream).
+**User ↔ Orchestrator:** Phoenix LiveView at `/` (single-upload), `/gallery` (archive / rate / filter / chef's-pick / project assignment / export), `/duplicates` (bursts and copies: keep the best, reject the rest), and `/logs` (live error stream).
 
 ### Operational ugliness (a sub-note on I)
 

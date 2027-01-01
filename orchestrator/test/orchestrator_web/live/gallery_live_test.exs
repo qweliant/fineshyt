@@ -164,7 +164,10 @@ defmodule OrchestratorWeb.GalleryLiveTest do
     assert {photo.suggested_tags, photo.curation_status} == {["fluffy"], "pending"}
 
     view |> element("#photo-details button[phx-click=collect]") |> render_click()
-    assert view |> form("#collect-project-form", project: " Garden ") |> render_submit() =~ "In “Garden”."
+
+    assert view |> form("#collect-project-form", project: " Garden ") |> render_submit() =~
+             "In “Garden”."
+
     assert Photos.get_photo!(a.id).project == "Garden"
     view |> element("#collect button", "Done") |> render_click()
     assert view |> element("#photo-details") |> render() =~ "Garden"

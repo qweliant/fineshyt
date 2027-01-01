@@ -6,7 +6,7 @@ defmodule Orchestrator.Workers.DupDetectionWorker do
   integer into the `dup_group` column.
 
   Pure DB + string-normalisation — no ML, no LLM call. Triggered from
-  the gallery's "Copies" tab and broadcasts `{:dup_detection_complete,
+  `/duplicates?show=copies` and broadcasts `{:dup_detection_complete,
   n_groups}` so the LiveView refreshes.
 
   See `Orchestrator.Photos.detect_and_assign_dup_groups/0` for the actual
