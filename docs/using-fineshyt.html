@@ -287,7 +287,8 @@
 <h3>2a. Open the gallery</h3>
 <p>
   Click <b>Gallery</b> at the top of the app to see the photos you've
-  imported. Click one to see it in full. You can search descriptions, moods,
+  imported. Click one to see it in full, with its description, tags and
+  scores next to it. You can search descriptions, moods,
   tags, projects and file names, or narrow by kind of photo and stars.
 </p>
 
@@ -296,7 +297,7 @@
   Each photo has a row of five stars below it. Click 1 for "ugh,"
   click 5 for "this is exactly what I want more of." Anything in
   between is fine — the model uses the full 1–5 range as gradient,
-  not buckets.
+  not buckets. Click the same star again to clear it.
 </p>
 <div class="tip">
   <b>Don't overthink it.</b> Ratings aren't permanent — you can change
@@ -321,7 +322,7 @@
 <p>
   After you've rated 20 photos, fineshyt has enough signal to
   start ranking the unrated ones. Photos that fit your taste pattern
-  get a <b>MATCH</b> badge in the gallery; the badge means "based on
+  get a <b>MATCH</b> badge in the gallery, with a score out of 100; the badge means "based on
   what you liked, this one probably belongs in your keepers."
 </p>
 
@@ -344,13 +345,11 @@
   many as you feel like.
 </div>
 
-<h3>3a. Override the model with Chef's Pick</h3>
+<h3>3a. Overrule it with a pick</h3>
 <p>
-  Sometimes the model is wrong. A photo you love doesn't get the MATCH
-  badge, or one you'd never publish does. Click <b>★ Chef's Pick</b>
-  on a photo to mark it as "this is a keeper regardless of what the
-  model thinks." Chef's Picks always count as matches, no matter the
-  numerical score.
+  Sometimes the model is wrong. A photo you love doesn't get the MATCH badge.
+  Click the <b>♥</b> under it to make it one of your picks. Picks always count
+  as matches, whatever the score says.
 </p>
 
 <hr/>
@@ -381,17 +380,19 @@
 
 <h3>5a. Assign a project</h3>
 <p>
-  Hover over a photo in the gallery and type a <b>project</b> name — anything
-  memorable like <code>amelia-and-josh-wedding</code>. To do many at once,
-  select them first. The <b>Projects</b> page shows each group together.
+  Click <b>Add to…</b> under a photo, type a <b>project</b> name such as
+  <code>amelia-and-josh-wedding</code>, and click <b>Set</b>. To do many at
+  once, tick the circle on each photo first. The <b>Projects</b> page shows each
+  group together.
 </p>
 
 <h3>5b. Pick out a collection</h3>
 <p>
   A photo has one project, but it can be in as many <b>collections</b> as you
   like. Use them for photos you've picked for a reason: some to print, some to
-  edit, your early work. In the gallery, select photos, type a name next to
-  <b>Add to collection</b>, and click it. They stay in their project.
+  edit, your early work. <b>Add to…</b> has those too. Or open a collection and
+  click <b>+ Add photos</b>, then click the ones you want. They stay in their
+  project.
 </p>
 <p>
   Click <b>edit</b> on a collection to say what it's for, and its page changes to
@@ -403,11 +404,15 @@
 
 <h3>5c. Export</h3>
 <p>
-  Open the project or collection, or filter the gallery by it, and click
-  <b>Export originals</b>. Choose a folder, and
-  fineshyt copies the full-quality files there, ready to edit or print. Your
-  originals stay where they are, and nothing in the folder is overwritten.
-  Keep the drive or card they came from plugged in.
+  Open a project or collection, or select photos in the gallery, and click
+  <b>Export</b>. Choose the <b>originals</b> to edit or print, or <b>small
+  JPEGs</b> for the web and email. fineshyt puts copies in a new folder and
+  never overwrites anything.
+</p>
+<p>
+  It tells you first if it can't reach some originals. Plug in the drive
+  they're on, or click <b>Find originals</b> and choose the folder they're in.
+  fineshyt matches them by name and date, and remembers where they are.
 </p>
 <p>
   For developers: this command in the <code>orchestrator</code> folder writes

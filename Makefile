@@ -438,7 +438,7 @@ c5-llama-logs:
 # uname so the local Mac / Linux build still drops a plain `fineshyt-ai-worker`.
 AI_WORKER_EXE     := $(if $(findstring MINGW,$(shell uname -s 2>/dev/null))$(findstring MSYS,$(shell uname -s 2>/dev/null)),.exe,)
 AI_WORKER_LAUNCHER := desktop/runtime/bin/fineshyt-ai-worker$(AI_WORKER_EXE)
-AI_WORKER_VERSION  := 0.2.3
+AI_WORKER_VERSION  := 0.3.0
 AI_WORKER_WHEEL    := ai_worker/dist/ai_worker-$(AI_WORKER_VERSION)-py3-none-any.whl
 # Wheel-affecting source. make uses these mtimes to decide whether to rebuild,
 # so make ai-worker-launcher (and `make desktop-dev` which depends on it) is
