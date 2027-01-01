@@ -40,7 +40,7 @@ defmodule OrchestratorWeb.GalleryLive do
 
   use OrchestratorWeb, :live_view
 
-  alias Orchestrator.Photos
+  alias Orchestrator.{Collections, Photos}
 
   # ── HEEx atoms ───────────────────────────────────────────────────────────
   # Mirror the design's React atoms (kit.jsx). Each one collapses ~100 chars
@@ -207,6 +207,8 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:search, "")
       |> assign(:page, 1)
       |> assign(:project_filter, params["project"])
+      |> assign(:collections, Collections.list())
+      |> assign(:collection, find_collection(params["collection"]))
       |> assign(:kind, nil)
       |> assign(:stars, nil)
       |> assign(:viewing, nil)
@@ -238,9 +240,17 @@ defmodule OrchestratorWeb.GalleryLive do
       search: socket.assigns.search,
       page: socket.assigns.page,
       project: socket.assigns.project_filter,
+      collection: socket.assigns.collection && socket.assigns.collection.id,
       kind: socket.assigns.kind,
       stars: socket.assigns.stars
     ]
+  end
+
+  defp find_collection(id) do
+    case Integer.parse(id || "") do
+      {id, ""} -> Collections.get(id)
+      _ -> nil
+    end
   end
 
   defp load_photos(socket) do
@@ -455,7 +465,8 @@ defmodule OrchestratorWeb.GalleryLive do
 
   @impl Phoenix.LiveView
   def handle_event("clear_filters", _params, socket) do
-    {:noreply, reload(socket, search: "", kind: nil, stars: nil, project_filter: nil)}
+    {:noreply,
+     reload(socket, search: "", kind: nil, stars: nil, project_filter: nil, collection: nil)}
   end
 
   @impl Phoenix.LiveView
@@ -492,6 +503,10 @@ defmodule OrchestratorWeb.GalleryLive do
 
     {:noreply, socket}
   end
+
+  @impl Phoenix.LiveView
+  def handle_event("set_collection_filter", %{"collection" => id}, socket),
+    do: {:noreply, reload(socket, collection: find_collection(id))}
 
   @impl Phoenix.LiveView
   def handle_event("set_project_filter", %{"project" => p}, socket) do
@@ -585,7 +600,13 @@ defmodule OrchestratorWeb.GalleryLive do
      socket
      |> assign(:new_photos, 0)
      |> assign(:projects, Photos.list_projects())
-     |> reload(filter: :all, sort: :newest, search: "", project_filter: nil)}
+     |> reload(
+       filter: :all,
+       sort: :newest,
+       search: "",
+       project_filter: nil,
+       collection: nil
+     )}
   end
 
   @impl Phoenix.LiveView
@@ -661,6 +682,34 @@ defmodule OrchestratorWeb.GalleryLive do
     if name == "",
       do: {:noreply, socket},
       else: handle_event("bulk_assign_project", %{"name" => name}, socket)
+  end
+
+  def handle_event("bulk_collect", %{"name" => name}, socket) do
+    # Clicked through the page's order, not by id, so they're kept as seen.
+    selected = socket.assigns.selected
+    seen = for %{id: id} <- socket.assigns.photos, id in selected, do: id
+    ids = seen ++ Enum.reject(selected, &(&1 in seen))
+
+    with true <- ids != [], {:ok, collection} <- Collections.find_or_create(name) do
+      added = Collections.add(collection, ids)
+      already = length(ids) - added
+
+      message =
+        "Added #{added} #{if added == 1, do: "photo", else: "photos"} to “#{collection.name}”." <>
+          if(already > 0, do: " #{already} already there.", else: "")
+
+      {:noreply,
+       socket
+       |> assign(selected: MapSet.new(), collections: Collections.list())
+       |> put_flash(:info, message)}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Type a name for the collection first.")}
+    end
+  end
+
+  def handle_event("bulk_take_out", _, %{assigns: %{collection: %{} = collection}} = socket) do
+    Collections.remove(collection, MapSet.to_list(socket.assigns.selected))
+    {:noreply, socket |> assign(:selected, MapSet.new()) |> reload([])}
   end
 
   def handle_event("bulk_reject", _, socket) do
@@ -1543,8 +1592,12 @@ defmodule OrchestratorWeb.GalleryLive do
             {@total} {if @total == 1, do: "photo", else: "photos"}
           </span>
           <.link
-            :if={@project_filter not in [nil, ""]}
-            navigate={~p"/projects?#{%{p: @project_filter, export: 1}}"}
+            :if={@collection || @project_filter not in [nil, ""]}
+            navigate={
+              if @collection,
+                do: ~p"/collections/#{@collection.id}?export=1",
+                else: ~p"/projects?#{%{p: @project_filter, export: 1}}"
+            }
             class="ml-auto rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95"
           >
             Export originals
@@ -1606,7 +1659,10 @@ defmodule OrchestratorWeb.GalleryLive do
             </select>
           </form>
           <button
-            :if={@search != "" or @kind != nil or @stars != nil or @project_filter not in [nil, ""]}
+            :if={
+              @search != "" or @kind != nil or @stars != nil or @project_filter not in [nil, ""] or
+                @collection != nil
+            }
             phx-click="clear_filters"
             class="rounded-full px-4 py-2.5 font-sans text-sm font-semibold text-ink transition-colors hover:bg-kitty-soft"
           >
@@ -1958,9 +2014,30 @@ defmodule OrchestratorWeb.GalleryLive do
           </div>
         <% end %>
 
+        <div
+          :if={@collections != [] and @filter not in [:bursts, :copies]}
+          class="mb-6 flex flex-wrap items-center gap-2"
+        >
+          <span class="mr-1 shrink-0 font-sans text-sm text-ink-soft">Collection</span>
+          <button
+            :for={{label, id} <- [{"Any", ""} | Enum.map(@collections, &{&1.name, &1.id})]}
+            phx-click="set_collection_filter"
+            phx-value-collection={id}
+            class={[
+              "rounded-full px-3 py-1.5 font-sans text-xs transition-colors",
+              if((@collection && @collection.id) == if(id == "", do: nil, else: id),
+                do: "bg-kitty font-semibold text-ink",
+                else: "bg-kitty-soft text-ink hover:bg-kitty/50"
+              )
+            ]}
+          >
+            {label}
+          </button>
+        </div>
+
         <%!-- Selection toolbar (sticky-feeling, only when there's a selection) --%>
         <%= if MapSet.size(@selected) > 0 do %>
-          <div class="sticky top-20 z-30 mb-4 flex flex-col md:flex-row md:items-center gap-3 rounded-2xl border border-line bg-white p-3 shadow-lg shadow-ink/10">
+          <div class="sticky top-20 z-30 mb-4 flex flex-col md:flex-row md:flex-wrap md:items-center gap-3 rounded-2xl border border-line bg-white p-3 shadow-lg shadow-ink/10">
             <p class="shrink-0 px-2 font-sans text-sm font-semibold text-ink">
               {MapSet.size(@selected)} selected
             </p>
@@ -1996,6 +2073,33 @@ defmodule OrchestratorWeb.GalleryLive do
                 Assign
               </button>
             </form>
+
+            <form id="collect-form" phx-submit="bulk_collect" class="flex min-w-[180px] flex-1 gap-1">
+              <input
+                type="text"
+                name="name"
+                placeholder="Collection name"
+                aria-label="Add to collection"
+                list="collection-names"
+                autocomplete="off"
+                maxlength="100"
+                class="min-w-0 flex-1 rounded-full border border-line bg-transparent px-4 py-1.5 font-sans text-sm placeholder-ink-soft/70 focus:border-kitty focus:outline-none"
+              />
+              <button
+                type="submit"
+                class="shrink-0 rounded-full bg-kitty px-4 py-1.5 font-sans text-sm font-semibold transition-colors hover:bg-[#ff9fb6]"
+              >
+                Add to collection
+              </button>
+            </form>
+
+            <button
+              :if={@collection}
+              phx-click="bulk_take_out"
+              class="shrink-0 rounded-full px-3 py-1.5 font-sans text-sm transition-colors hover:bg-kitty-soft"
+            >
+              Take out of “{@collection.name}”
+            </button>
 
             <button
               phx-click="bulk_reject"
@@ -2372,6 +2476,10 @@ defmodule OrchestratorWeb.GalleryLive do
         <%!-- Suggestions for every project field on the page --%>
         <datalist id="project-names">
           <option :for={project <- @projects} value={project}></option>
+        </datalist>
+
+        <datalist id="collection-names">
+          <option :for={collection <- @collections} value={collection.name}></option>
         </datalist>
 
         <.photo_viewer

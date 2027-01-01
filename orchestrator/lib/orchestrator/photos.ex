@@ -109,6 +109,7 @@ defmodule Orchestrator.Photos do
       * `:stars` — `"5"`, `"4"`, `"3"` (that many or more), `"low"` (1–2),
         `"rated"` or `"unrated"`
       * `:project` — restrict to photos with this project name
+      * `:collection` — restrict to photos in the collection with this id
 
   ## Returns
 
@@ -159,12 +160,12 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  `{file name, original's path or nil}` for every photo in a project that isn't
-  rejected, for `Orchestrator.Originals`. `stars` is as in `list_photos/1`.
+  `{file name, original's path or nil}` for every photo that isn't rejected, for
+  `Orchestrator.Originals`. Takes `:project`, `:collection` and `:stars`.
   """
-  def list_originals(project, stars \\ nil) do
+  def list_originals(opts) do
     base_query(:all)
-    |> narrow(project: project, stars: stars)
+    |> narrow(opts)
     |> order_by([p], p.id)
     |> select([p], {p.source_path, p.file_path})
     |> Repo.all()
@@ -226,6 +227,9 @@ defmodule Orchestrator.Photos do
   """
   def page_size, do: @page_size
 
+  @doc "Statuses of photos to show: everything but rejected ones."
+  def usable_statuses, do: @usable
+
   defp base_query(:failed), do: from(p in Photo, where: p.curation_status == "failed")
   defp base_query(:rejected), do: from(p in Photo, where: p.curation_status == "rejected")
 
@@ -265,9 +269,17 @@ defmodule Orchestrator.Photos do
   defp narrow(q, opts) do
     q
     |> apply_project_filter(opts[:project])
+    |> apply_collection(opts[:collection])
     |> apply_kind(opts[:kind])
     |> apply_stars(opts[:stars])
     |> apply_search(opts[:search] || "")
+  end
+
+  defp apply_collection(q, nil), do: q
+
+  defp apply_collection(q, id) do
+    members = from m in "collection_photos", where: m.collection_id == ^id, select: m.photo_id
+    where(q, [p], p.id in subquery(members))
   end
 
   defp apply_kind(q, nil), do: q

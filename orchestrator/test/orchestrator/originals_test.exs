@@ -29,7 +29,7 @@ defmodule Orchestrator.OriginalsTest do
   end
 
   defp export(folder, stars \\ nil) do
-    assert :ok = Originals.start("Print", folder, stars)
+    assert :ok = Originals.start("Print", [project: "Print", stars: stars], folder)
     finished()
   end
 

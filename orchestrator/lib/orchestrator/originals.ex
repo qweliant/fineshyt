@@ -1,6 +1,6 @@
 defmodule Orchestrator.Originals do
   @moduledoc """
-  Copies a project's original files to a folder, for editing and printing.
+  Copies the original files of a project or collection to a folder, for editing and printing.
 
   One export runs at a time, in the background, so leaving the page doesn't
   stop it. Files already in the folder are never overwritten: the same photo is
@@ -25,7 +25,7 @@ defmodule Orchestrator.Originals do
   @doc """
   The current or last export since the app opened, or `nil`:
 
-    * `:project`, `:folder`, `:total`
+    * `:name`, `:folder`, `:total`
     * `:copied`, `:already_there` — how many photos
     * `:missing` — names of photos whose original can't be found
     * `:failed` — `{name, reason}` for each that couldn't be copied
@@ -34,15 +34,16 @@ defmodule Orchestrator.Originals do
   def status(server \\ __MODULE__), do: GenServer.call(server, :status)
 
   @doc """
-  Start copying. `stars` is as in `Photos.list_photos/1`, or `nil` for all.
+  Start copying the photos that `scope` selects, which is as in
+  `Photos.list_photos/1`. `name` is what to call them on screen.
   """
-  def start(project, folder, stars \\ nil, server \\ __MODULE__) do
-    photos = Photos.list_originals(project, stars)
+  def start(name, scope, folder, server \\ __MODULE__) do
+    photos = Photos.list_originals(scope)
 
     cond do
       Path.type(folder) != :absolute or not File.dir?(folder) -> {:error, :no_folder}
       photos == [] -> {:error, :no_photos}
-      true -> GenServer.call(server, {:start, project, Path.expand(folder), photos})
+      true -> GenServer.call(server, {:start, name, Path.expand(folder), photos})
     end
   end
 
@@ -57,9 +58,9 @@ defmodule Orchestrator.Originals do
   def handle_call({:start, _, _, _}, _from, %{task: %Task{}} = state),
     do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:start, project, folder, photos}, _from, state) do
+  def handle_call({:start, name, folder, photos}, _from, state) do
     export = %{
-      project: project,
+      name: name,
       folder: folder,
       total: length(photos),
       copied: 0,
