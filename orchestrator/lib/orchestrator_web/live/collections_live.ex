@@ -5,15 +5,14 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   import OrchestratorWeb.CollectionTools
 
-  alias Orchestrator.{Collections, Photos}
+  alias Orchestrator.Collections
   alias Orchestrator.Collections.{Print, Type}
-  alias Orchestrator.Photos.Original
   alias OrchestratorWeb.ExportPanel
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     if connected?(socket), do: ExportPanel.subscribe()
-    {:ok, assign(socket, error: nil, editing: false, picked: nil, tried: MapSet.new())}
+    {:ok, assign(socket, error: nil, editing: false, picked: nil)}
   end
 
   @impl Phoenix.LiveView
@@ -158,41 +157,6 @@ defmodule OrchestratorWeb.CollectionsLive do
     {:noreply, if(found? && socket.assigns.collection, do: load_items(socket), else: socket)}
   end
 
-  @impl Phoenix.LiveView
-  def handle_async(:read_originals, {:ok, read}, socket) when read > 0,
-    do: {:noreply, load_items(socket)}
-
-  def handle_async(:read_originals, _, socket), do: {:noreply, socket}
-
-  # Photos imported before this was collected, with the drive plugged in.
-  defp read_originals(socket) do
-    missing =
-      for %{photo: %{original: nil, source_path: path} = photo} <- socket.assigns.items,
-          path not in [nil, ""],
-          photo.id not in socket.assigns.tried,
-          do: {photo.id, path}
-
-    if missing == [] or not connected?(socket) do
-      socket
-    else
-      socket
-      |> update(:tried, &MapSet.union(&1, MapSet.new(missing, fn {id, _} -> id end)))
-      |> start_async(:read_originals, fn ->
-        missing
-        |> Task.async_stream(
-          fn {id, path} ->
-            original = File.regular?(path) && Original.read(path)
-            if original, do: Photos.set_original(id, original)
-            !!original
-          end,
-          max_concurrency: 4,
-          timeout: :infinity
-        )
-        |> Enum.count(&(&1 == {:ok, true}))
-      end)
-    end
-  end
-
   defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
 
   defp load_items(socket) do
@@ -206,8 +170,7 @@ defmodule OrchestratorWeb.CollectionsLive do
         do: for(item <- items, Collections.landscape?(item), into: MapSet.new(), do: item.id),
         else: MapSet.new()
 
-    socket = assign(socket, type: type, items: items, wide: wide)
-    if Type.tool?(type, :frame), do: read_originals(socket), else: socket
+    assign(socket, type: type, items: items, wide: wide)
   end
 
   defp message(%{errors: [{_, {message, _}} | _]}), do: message

@@ -353,10 +353,6 @@ defmodule Orchestrator.Photos do
     )
   end
 
-  @doc "Remember what the original holds, for a photo that doesn't know yet."
-  def set_original(id, original),
-    do: Repo.update_all(from(p in Photo, where: p.id == ^id), set: [original: original])
-
   # Every word has to match, in any order and any field. Matching from the
   # start of a word keeps "cat" from finding "location".
   defp apply_search(q, search) do

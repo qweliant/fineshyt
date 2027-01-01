@@ -5,7 +5,6 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
 
   alias Orchestrator.{Collections, Originals, Photos}
   alias Orchestrator.Collections.{Print, Type}
-  alias Orchestrator.FakeAiWorker
   alias Orchestrator.Photos.Original
 
   defp photo(name, attrs \\ %{}) do
@@ -296,30 +295,22 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
       assert Print.ppi(%{print | size: :"8x12", fit: :whole}, square) == 300
     end
 
-    @tag :tmp_dir
-    test "prints are grouped by size and say what the original allows",
-         %{conn: conn, tmp_dir: dir} do
-      path = Path.join(dir, "old.nef")
-      File.write!(path, "raw")
-      raw = %{"width" => 6000, "height" => 4000, "format" => "raw", "bits" => 14}
-      FakeAiWorker.start(%{"/api/v1/exif" => {200, %{"captured_at" => nil, "original" => raw}}})
+    test "prints are grouped by size and say what the original allows", %{conn: conn} do
+      raw = %Original{width: 6000, height: 4000, format: "raw", bits: 14}
       small = %Original{width: 1500, height: 1000, format: "jpeg"}
 
       [old, web, lost] = [
-        photo("old", %{source_path: path}),
+        photo("old", %{original: raw}),
         photo("web", %{original: small}),
         photo("lost")
       ]
 
       {:ok, set} = collection("Hall", [old, web, lost]) |> Collections.update(%{type: :print})
       {:ok, view, _} = live(conn, "/collections/#{set.id}")
-      # The one imported before this was kept gets looked up.
-      render_async(view, 2_000)
       assert has_element?(view, "#photo-#{old.id}", "Best quality")
       assert has_element?(view, "#photo-#{web.id}", "Too large for this file")
       assert has_element?(view, "#photo-#{lost.id}", "Quality unknown")
       assert render(view) =~ "1 photo won&#39;t look good this large."
-      assert Photos.get_photo!(old.id).original.bits == 14
 
       [_, item, _] = Collections.items(set)
       html = render_click(view, "pick", %{"id" => "#{item.id}"})

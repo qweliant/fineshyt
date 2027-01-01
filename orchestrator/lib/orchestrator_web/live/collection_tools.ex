@@ -202,7 +202,7 @@ defmodule OrchestratorWeb.CollectionTools do
     ~H"""
     <p class="mt-3 rounded-2xl bg-purin-soft px-4 py-3">
       Fineshyt hasn't seen this photo's original, so it can't tell how large it can be printed.
-      Plug in its drive, or use <b>Find originals</b> under Export.
+      Use <b>Find originals</b> under Export.
     </p>
     """
   end
