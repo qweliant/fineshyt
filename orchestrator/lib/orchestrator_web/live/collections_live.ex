@@ -151,11 +151,7 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
 
-  def handle_info(message, socket) do
-    socket = ExportPanel.handle_message(message, socket)
-    found? = match?({:originals_finder, %{state: :done}}, message)
-    {:noreply, if(found? && socket.assigns.collection, do: load_items(socket), else: socket)}
-  end
+  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
   defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
 

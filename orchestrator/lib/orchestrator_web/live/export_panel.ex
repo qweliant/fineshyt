@@ -15,22 +15,14 @@ defmodule OrchestratorWeb.ExportPanel do
 
   use OrchestratorWeb, :live_component
 
-  alias Orchestrator.{Collections, Facet, FolderPicker, Originals, OriginalsFinder}
+  alias Orchestrator.{Collections, Facet, FolderPicker, Originals}
   alias Orchestrator.Collections.{Export, Sheet}
 
-  def subscribe do
-    Originals.subscribe()
-    OriginalsFinder.subscribe()
-  end
+  def subscribe, do: Originals.subscribe()
 
   @doc "Pass on what the exports say. Returns the socket."
   def handle_message({:originals, export}, socket) do
     send_update(__MODULE__, id: "export", export: export)
-    socket
-  end
-
-  def handle_message({:originals_finder, search}, socket) do
-    send_update(__MODULE__, id: "export", search: search)
     socket
   end
 
@@ -47,19 +39,12 @@ defmodule OrchestratorWeb.ExportPanel do
        error: nil,
        check: nil,
        export: Originals.status(),
-       search: OriginalsFinder.status(),
        can_browse: FolderPicker.available?()
      )}
   end
 
   @impl Phoenix.LiveComponent
   def update(%{export: export}, socket), do: {:ok, assign(socket, :export, export)}
-
-  def update(%{search: search}, socket) do
-    socket = assign(socket, :search, search)
-    finished? = search && search.state not in [:looking, :matching]
-    {:ok, if(finished? && socket.assigns.open, do: check(socket), else: socket)}
-  end
 
   def update(assigns, socket) do
     opening? = assigns.open and not socket.assigns.open
@@ -85,13 +70,9 @@ defmodule OrchestratorWeb.ExportPanel do
     {:noreply, if(params["export"], do: choose(socket, params["export"]), else: socket)}
   end
 
-  def handle_event("browse", %{"for" => purpose}, socket) when purpose in ["export", "find"] do
-    prompt =
-      if purpose == "export",
-        do: "Choose where to put the photos",
-        else: "Choose the folder or drive with your original photos"
-
-    {:noreply, start_async(socket, {:browse, purpose}, fn -> FolderPicker.pick(prompt) end)}
+  def handle_event("browse", _params, socket) do
+    pick = fn -> FolderPicker.pick("Choose where to put the photos") end
+    {:noreply, start_async(socket, :browse, pick)}
   end
 
   def handle_event("export", params, socket) do
@@ -110,8 +91,6 @@ defmodule OrchestratorWeb.ExportPanel do
     end
   end
 
-  def handle_event("find", %{"folder" => folder}, socket), do: {:noreply, find(socket, folder)}
-
   def handle_event("close", _params, socket) do
     send(self(), :close_export)
     {:noreply, socket}
@@ -124,16 +103,6 @@ defmodule OrchestratorWeb.ExportPanel do
 
   def handle_event("dismiss", _params, socket) do
     Originals.dismiss()
-    {:noreply, socket}
-  end
-
-  def handle_event("stop_search", _params, socket) do
-    OriginalsFinder.stop()
-    {:noreply, socket}
-  end
-
-  def handle_event("dismiss_search", _params, socket) do
-    OriginalsFinder.dismiss()
     {:noreply, socket}
   end
 
@@ -158,26 +127,16 @@ defmodule OrchestratorWeb.ExportPanel do
     end
   end
 
-  defp find(socket, folder) do
-    case OriginalsFinder.start(String.trim(folder)) do
-      :ok -> assign(socket, :error, nil)
-      {:error, reason} -> assign(socket, :error, error(reason))
-    end
-  end
-
   @impl Phoenix.LiveComponent
   def handle_async(:check, {:ok, check}, socket), do: {:noreply, assign(socket, :check, check)}
   def handle_async(:check, _, socket), do: {:noreply, socket}
 
-  def handle_async({:browse, "export"}, {:ok, {:ok, folder}}, socket),
+  def handle_async(:browse, {:ok, {:ok, folder}}, socket),
     do: {:noreply, assign(socket, folder: folder, error: nil)}
 
-  def handle_async({:browse, "find"}, {:ok, {:ok, folder}}, socket),
-    do: {:noreply, find(socket, folder)}
+  def handle_async(:browse, {:ok, :cancelled}, socket), do: {:noreply, socket}
 
-  def handle_async({:browse, _}, {:ok, :cancelled}, socket), do: {:noreply, socket}
-
-  def handle_async({:browse, _}, _, socket) do
+  def handle_async(:browse, _, socket) do
     error = "The folder window didn't open. Paste the folder's path instead."
     {:noreply, assign(socket, :error, error)}
   end
@@ -202,8 +161,6 @@ defmodule OrchestratorWeb.ExportPanel do
 
   defp photos(1), do: "1 photo"
   defp photos(n), do: "#{n} photos"
-
-  defp searching?(search), do: search != nil and search.state in [:looking, :matching]
 
   @impl Phoenix.LiveComponent
   def render(assigns) do
@@ -302,13 +259,7 @@ defmodule OrchestratorWeb.ExportPanel do
               </label>
             </div>
 
-            <.readiness
-              check={@check}
-              files={@choices.files}
-              search={@search}
-              can_browse={@can_browse}
-              target={@myself}
-            />
+            <.readiness check={@check} />
 
             <div>
               <label for="export-folder" class="mb-2 block font-semibold">Where to</label>
@@ -326,7 +277,6 @@ defmodule OrchestratorWeb.ExportPanel do
                   :if={@can_browse}
                   type="button"
                   phx-click="browse"
-                  phx-value-for="export"
                   phx-target={@myself}
                   class="rounded-full border border-line bg-white px-6 py-3 hover:bg-kitty-soft"
                 >
@@ -360,21 +310,16 @@ defmodule OrchestratorWeb.ExportPanel do
       </div>
 
       <div
-        :if={@export || @search}
-        class="fixed right-4 bottom-4 left-4 z-50 space-y-3 font-sans text-sm text-ink sm:left-auto sm:w-96"
+        :if={@export}
+        class="fixed right-4 bottom-4 left-4 z-50 font-sans text-sm text-ink sm:left-auto sm:w-96"
       >
-        <.search :if={@search} search={@search} target={@myself} />
-        <.status :if={@export} export={@export} target={@myself} />
+        <.status export={@export} target={@myself} />
       </div>
     </div>
     """
   end
 
   attr :check, :map, required: true
-  attr :files, :atom, required: true
-  attr :search, :map, required: true
-  attr :can_browse, :boolean, required: true
-  attr :target, :any, required: true
 
   # Says what's wrong before the export instead of after it.
   defp readiness(assigns) do
@@ -397,77 +342,14 @@ defmodule OrchestratorWeb.ExportPanel do
         </p>
         <p :if={@check.away > 0}>
           {photos(@check.away)} can't be reached. Plug in the drive they're on, then open this again.
-          If you've moved them, find them below.
         </p>
         <p :if={@check.unknown > 0}>
-          {photos(@check.unknown)} came in before Fineshyt kept track of originals, so it doesn't
-          know where {if @check.unknown == 1, do: "that one is", else: "those are"}.
-        </p>
-        <p :if={@files == :originals and searching?(@search)}>
-          Looking for them now. This updates when it's done.
-        </p>
-        <button
-          :if={@files == :originals and @can_browse and !searching?(@search)}
-          type="button"
-          phx-click="browse"
-          phx-value-for="find"
-          phx-target={@target}
-          class="rounded-full border border-line bg-white px-5 py-2 font-semibold hover:bg-kitty-soft"
-        >
-          Find originals
-        </button>
-        <p :if={@files == :originals and @can_browse and !searching?(@search)} class="text-ink-soft">
-          Choose the folder or drive they're on. Fineshyt matches your whole library by name and
-          date, so you only do this once.
+          Fineshyt doesn't know where {if @check.unknown == 1,
+            do: "the original of 1 photo is",
+            else: "the originals of #{photos(@check.unknown)} are"}.
         </p>
       </div>
     </div>
-    """
-  end
-
-  attr :search, :map, required: true
-  attr :target, :any, required: true
-
-  defp search(assigns) do
-    done = assigns.search.found + assigns.search.unsure + assigns.search.not_found
-    assigns = assign(assigns, done: done)
-
-    ~H"""
-    <section id="search-status" class="rounded-2xl border border-line bg-white p-5 shadow-xl">
-      <div class="flex items-start justify-between gap-4">
-        <p role="status" class="font-semibold">
-          <%= case @search.state do %>
-            <% :looking -> %>
-              Looking through the folder…
-            <% :matching -> %>
-              Matching photos: {@done} of {@search.total}
-            <% :done -> %>
-              Found {@search.found} of {photos(@search.total)}
-            <% :stopped -> %>
-              Stopped looking for originals
-            <% :not_ready -> %>
-              The AI part of Fineshyt is still starting. Try again in a minute.
-            <% :crashed -> %>
-              Something went wrong looking for originals.
-          <% end %>
-        </p>
-        <.card_button
-          label={if searching?(@search), do: "Stop", else: "Close"}
-          event={if searching?(@search), do: "stop_search", else: "dismiss_search"}
-          target={@target}
-        />
-      </div>
-      <.bar :if={@search.state == :matching} done={@done} total={@search.total} />
-      <div :if={@search.state in [:done, :stopped]} class="mt-2 space-y-1 text-ink-soft">
-        <p :if={@search.state == :stopped}>{photos(@search.found)} found so far.</p>
-        <p :if={@search.unsure > 0}>
-          {photos(@search.unsure)} could be more than one file, so {if @search.unsure == 1,
-            do: "it was",
-            else: "they were"} left alone.
-        </p>
-        <p :if={@search.not_found > 0}>{photos(@search.not_found)} aren't in that folder.</p>
-      </div>
-    </section>
     """
   end
 

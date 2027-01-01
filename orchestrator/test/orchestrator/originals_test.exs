@@ -109,6 +109,7 @@ defmodule Orchestrator.OriginalsTest do
     assert html =~ "2 photos"
     view |> element("button", "Export") |> render_click()
     assert render_async(view, 2_000) =~ "1 of 2 photos can be exported right now."
+    assert render(view) =~ "where the original of 1 photo is"
     assert render(view) =~ "1 photo can&#39;t be reached"
 
     # Filtering the gallery by project offers it too.
