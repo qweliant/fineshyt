@@ -2193,6 +2193,7 @@ defmodule OrchestratorWeb.GalleryLive do
           count={length(@photos)}
           score={Photos.vibe_score(@viewing, @tag_profile) || @viewing.preference_score}
           collections={@viewing_in}
+          covered={@collecting != nil}
         />
 
         <%!-- Inspector overlay (Direction C) — focus layer for a single group.

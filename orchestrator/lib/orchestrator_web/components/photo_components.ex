@@ -228,6 +228,7 @@ defmodule OrchestratorWeb.PhotoComponents do
   attr :count, :integer, required: true
   attr :score, :integer, default: nil
   attr :collections, :list, default: [], doc: "the ones the photo is in"
+  attr :covered, :boolean, default: false, doc: "another window is on top and has the keyboard"
 
   def photo_viewer(assigns) do
     ~H"""
@@ -236,7 +237,7 @@ defmodule OrchestratorWeb.PhotoComponents do
       role="dialog"
       aria-modal="true"
       aria-label="Full photo"
-      phx-window-keydown="viewer_key"
+      phx-window-keydown={!@covered && "viewer_key"}
       phx-remove={JS.focus(to: "#photo-#{@photo.id}")}
       class="fixed inset-0 z-50 bg-neutral-900 font-sans text-sm text-neutral-200"
     >

@@ -56,13 +56,12 @@ defmodule OrchestratorWeb.CoreComponents do
       id={@id}
       phx-click={JS.push("lv:clear-flash", value: %{key: @kind}) |> hide("##{@id}")}
       role="alert"
-      class="toast toast-top toast-end z-50"
+      class="fixed bottom-4 left-4 z-[70] max-w-[calc(100vw-2rem)] font-sans text-sm sm:max-w-96"
       {@rest}
     >
       <div class={[
-        "alert w-80 sm:w-96 max-w-80 sm:max-w-96 text-wrap",
-        @kind == :info && "alert-info",
-        @kind == :error && "alert-error"
+        "flex items-start gap-3 rounded-2xl px-5 py-4 shadow-xl",
+        if(@kind == :error, do: "bg-[#a3324f] text-white", else: "bg-ink text-white")
       ]}>
         <.icon :if={@kind == :info} name="hero-information-circle" class="size-5 shrink-0" />
         <.icon :if={@kind == :error} name="hero-exclamation-circle" class="size-5 shrink-0" />
