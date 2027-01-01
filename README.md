@@ -266,6 +266,10 @@ mix fineshyt.quality_backfill --source /Volumes/Photos/originals
 
 # EXIF timestamps (needs originals — converted JPEGs have EXIF stripped)
 mix fineshyt.exif_backfill --source /Volumes/Photos/originals
+
+# Where each original is, with its size and file type, for print quality.
+# From the repo root. Only looks, until you add --write.
+ai_worker/.venv/bin/python scripts/backfill_originals.py /Volumes/Photos/originals
 ```
 
 ## Blog export
