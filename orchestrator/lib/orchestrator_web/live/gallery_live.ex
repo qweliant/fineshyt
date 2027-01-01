@@ -130,8 +130,35 @@ defmodule OrchestratorWeb.GalleryLive do
       |> assign(:match_threshold, @match_threshold)
       |> assign(:new_photos, 0)
       |> load_photos()
+      |> attach_hook(:still_there, :handle_event, &still_there/3)
 
     {:ok, socket}
+  end
+
+  # Another window may have deleted the photo for good.
+  defp still_there(event, params, socket) do
+    viewing = socket.assigns.viewing
+
+    id =
+      case params do
+        %{"id" => id} -> String.to_integer(id)
+        %{"_id" => id} -> String.to_integer(id)
+        _ when event == "viewer_key" and viewing != nil -> viewing.id
+        _ -> nil
+      end
+
+    if id == nil or Photos.exists?(id) do
+      {:cont, socket}
+    else
+      viewing = if viewing && viewing.id != id, do: viewing
+
+      {:halt,
+       socket
+       |> assign(viewing: viewing, collecting: nil)
+       |> update(:selected, &MapSet.delete(&1, id))
+       |> load_photos()
+       |> put_flash(:error, "That photo was deleted in another window.")}
+    end
   end
 
   # ── helpers ──────────────────────────────────────────────────────────────
@@ -182,6 +209,12 @@ defmodule OrchestratorWeb.GalleryLive do
   defp load_photos(socket) do
     socket = fetch_photos(socket)
 
+    # Photos that were taken away can have been all of the last page.
+    socket =
+      if socket.assigns.page > socket.assigns.pages,
+        do: socket |> assign(:page, socket.assigns.pages) |> fetch_photos(),
+        else: socket
+
     added =
       case socket.assigns.adding do
         %{} = collection ->
@@ -205,21 +238,9 @@ defmodule OrchestratorWeb.GalleryLive do
     opts = query_opts(socket)
 
     if socket.assigns.sort == :vibe_desc do
-      # Vibe is computed in-memory from the tag profile. Rank the whole
-      # filtered library from a lightweight {id, tags, preference_score}
-      # projection (NOT full structs — avoids decoding every clip_embedding
-      # blob), slice the page's ids, then load only those 60 full rows.
-      profile = socket.assigns.tag_profile
-
-      ranked =
-        Photos.list_for_vibe_ranking(opts)
-        |> Enum.sort_by(
-          fn {_id, tags, pref} ->
-            {Photos.vibe_score_for_tags(tags, profile) || -1, pref || -1}
-          end,
-          :desc
-        )
-
+      # Ranked in memory from ids and tags only, without every photo's large
+      # embedding. Then only the page's photos are loaded.
+      ranked = Photos.rank_by_tags(opts, socket.assigns.tag_profile)
       total = length(ranked)
       pages = max(1, ceil(total / Photos.page_size()))
 
@@ -227,7 +248,6 @@ defmodule OrchestratorWeb.GalleryLive do
         ranked
         |> Enum.drop((socket.assigns.page - 1) * Photos.page_size())
         |> Enum.take(Photos.page_size())
-        |> Enum.map(&elem(&1, 0))
 
       assign(socket, photos: Photos.list_by_ids_ordered(page_ids), total: total, pages: pages)
     else
@@ -242,7 +262,14 @@ defmodule OrchestratorWeb.GalleryLive do
   # they are, and let the user ask for new ones.
   defp refresh_in_place(socket) do
     ids = Enum.map(socket.assigns.photos, & &1.id)
-    photos = Photos.list_by_ids_ordered(ids)
+    rejected? = socket.assigns.filter == :rejected
+
+    # Without ones that another window has rejected or restored.
+    photos =
+      ids
+      |> Photos.list_by_ids_ordered()
+      |> Enum.filter(&(&1.curation_status == "rejected" == rejected?))
+
     viewing = socket.assigns.viewing
 
     socket
@@ -277,6 +304,8 @@ defmodule OrchestratorWeb.GalleryLive do
     trigger_preference_retrain()
     socket |> assign(:tag_profile, Photos.tag_affinity_profile()) |> refresh_in_place()
   end
+
+  defp reject(%{assigns: %{filter: :rejected}} = socket, _id), do: socket
 
   defp reject(socket, id) do
     Photos.reject_photo(id)
@@ -545,13 +574,7 @@ defmodule OrchestratorWeb.GalleryLive do
      socket
      |> assign(:new_photos, 0)
      |> assign(:projects, Photos.list_projects())
-     |> reload(
-       filter: :all,
-       sort: :newest,
-       search: "",
-       project_filter: nil,
-       collection: nil
-     )}
+     |> reload([filter: :all, sort: :newest] ++ @everything)}
   end
 
   @impl Phoenix.LiveView
@@ -567,7 +590,7 @@ defmodule OrchestratorWeb.GalleryLive do
 
   @impl Phoenix.LiveView
   def handle_event("retry_all_failed", _params, socket) do
-    failed = Photos.list_photos(filter: :failed, page: 1)
+    failed = Photos.list_for_export(filter: :failed)
 
     requeued = Enum.count(failed, &match?({:ok, _}, Orchestrator.Ingest.retry(&1.id)))
 
@@ -612,14 +635,22 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   def handle_event("add_selected", _, %{assigns: %{adding: %{} = collection}} = socket) do
-    added = Collections.add(collection, selected_ids(socket))
-    photos = if added == 1, do: "1 photo", else: "#{added} photos"
+    if Collections.get(collection.id) do
+      added = Collections.add(collection, selected_ids(socket))
 
-    {:noreply,
-     socket
-     |> assign(:selected, MapSet.new())
-     |> put_flash(:info, "Added #{photos} to “#{collection.name}”.")
-     |> load_photos()}
+      {:noreply,
+       socket
+       |> assign(:selected, MapSet.new())
+       |> put_flash(:info, "Added #{photos(added)} to “#{collection.name}”.")
+       |> load_photos()}
+    else
+      # The selection stays, to be added somewhere else.
+      {:noreply,
+       socket
+       |> put_flash(:error, "“#{collection.name}” doesn't exist any more.")
+       |> assign(adding: nil, collections: Collections.list())
+       |> load_photos()}
+    end
   end
 
   def handle_event("add_selected", params, socket), do: handle_event("collect", params, socket)
@@ -715,7 +746,7 @@ defmodule OrchestratorWeb.GalleryLive do
   end
 
   def handle_info({:preference_scores_updated, _version}, socket) do
-    {:noreply, load_photos(socket)}
+    {:noreply, refresh_in_place(socket)}
   end
 
   def handle_info({:curation_failed, _ref, _basename, _reason}, socket) do
@@ -753,6 +784,13 @@ defmodule OrchestratorWeb.GalleryLive do
   defp project_value(:none), do: "-"
   defp project_value(nil), do: ""
   defp project_value(name), do: "=" <> name
+
+  # With the one in use, even if no photo has it any more.
+  defp project_options(projects, used) do
+    used = if is_binary(used) and used != "", do: [used], else: []
+    names = Enum.sort(Enum.uniq(projects ++ used))
+    [{"Not in a project", "-"} | Enum.map(names, &{&1, "=" <> &1})]
+  end
 
   defp title(:rejected), do: "Rejected"
   defp title(:failed), do: "No description"
@@ -857,8 +895,7 @@ defmodule OrchestratorWeb.GalleryLive do
           <select
             :for={
               {name, label, any, options, value} <- [
-                {"project", "Project", "Any project",
-                 [{"Not in a project", "-"} | Enum.map(@projects, &{&1, "=" <> &1})],
+                {"project", "Project", "Any project", project_options(@projects, @project_filter),
                  project_value(@project_filter)},
                 {"collection", "Collection", "Any collection",
                  Enum.map(@collections, &{&1.name, &1.id}), @collection && @collection.id},
@@ -1149,7 +1186,11 @@ defmodule OrchestratorWeb.GalleryLive do
               true -> "Gallery photos"
             end
           }
-          scope={if selection?, do: [ids: MapSet.to_list(@selected)], else: showing(assigns)}
+          scope={
+            if selection?,
+              do: [ids: selected_ids(%{assigns: assigns})],
+              else: [sort: @sort] ++ showing(assigns)
+          }
           collection={if selection?, do: nil, else: @collection}
           open={@export_open}
         />

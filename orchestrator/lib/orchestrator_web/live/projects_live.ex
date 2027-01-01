@@ -140,7 +140,7 @@ defmodule OrchestratorWeb.ProjectsLive do
           module={ExportPanel}
           id="export"
           name={@selected_project || ""}
-          scope={[project: @selected_project]}
+          scope={[project: @selected_project, sort: :newest]}
           open={@selected_project != nil and @export_open}
         />
 

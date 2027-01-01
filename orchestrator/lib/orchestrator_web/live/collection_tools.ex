@@ -120,8 +120,10 @@ defmodule OrchestratorWeb.CollectionTools do
       class="rounded-3xl border border-line bg-white p-5 font-sans text-sm lg:sticky lg:top-24 lg:max-h-[calc(100dvh-7rem)] lg:overflow-y-auto"
     >
       <div :if={!@item}>
-        <h2 class="text-base font-bold">All {@count} photos</h2>
-        <p class="mt-1 text-ink-soft">Click a photo to give it its own settings.</p>
+        <h2 class="text-base font-bold">
+          {if @count == 1, do: "The photo", else: "All #{@count} photos"}
+        </h2>
+        <p :if={@count > 1} class="mt-1 text-ink-soft">Click a photo to give it its own settings.</p>
       </div>
       <div :if={@item}>
         <button type="button" phx-click="pick" phx-value-id="" class="text-ink-soft hover:text-ink">

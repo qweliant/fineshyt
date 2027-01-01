@@ -52,10 +52,14 @@ defmodule Orchestrator.Collections do
 
   def create(attrs), do: %Collection{} |> Collection.changeset(attrs) |> Repo.insert()
 
-  def update(collection, attrs), do: collection |> Collection.changeset(attrs) |> Repo.update()
+  def update(collection, attrs), do: collection |> Collection.changeset(attrs) |> save()
+
+  # Another window may have deleted it, which is an error and not a crash.
+  defp save(changeset),
+    do: Repo.update(changeset, stale_error_field: :id, stale_error_message: "It was deleted.")
 
   @doc "Delete the collection. Its photos stay."
-  def delete(collection), do: Repo.delete(collection)
+  def delete(collection), do: Repo.delete(collection, allow_stale: true)
 
   @doc "The collection with this name, whatever its capitals, made if there isn't one."
   def find_or_create(name) do
@@ -67,12 +71,17 @@ defmodule Orchestrator.Collections do
     end
   end
 
-  @doc "Add photos in the order given. Returns how many weren't there yet."
+  @doc """
+  Add photos in the order given. Returns how many weren't there yet. Leaves out
+  photos that were deleted in the meantime.
+  """
   def add(%Collection{id: id}, photo_ids) do
+    there = MapSet.new(Repo.all(from p in Photo, where: p.id in ^photo_ids, select: p.id))
     last = Repo.one(from m in Item, where: m.collection_id == ^id, select: max(m.position)) || 0
 
     rows =
       for {photo_id, n} <- Enum.with_index(photo_ids, 1),
+          photo_id in there,
           do: %{collection_id: id, photo_id: photo_id, position: last + n}
 
     {added, _} = Repo.insert_all(Item, rows, on_conflict: :nothing)
@@ -100,7 +109,7 @@ defmodule Orchestrator.Collections do
     |> Enum.map(fn {item, photo} -> %{item | photo: photo} end)
   end
 
-  def update_item(%Item{} = item, attrs), do: item |> Item.changeset(attrs) |> Repo.update()
+  def update_item(%Item{} = item, attrs), do: item |> Item.changeset(attrs) |> save()
 
   @doc "Move a photo one place earlier (`-1`) or later (`1`) in `items/1`."
   def move(%Collection{} = collection, item_id, step) when step in [-1, 1] do
@@ -143,11 +152,11 @@ defmodule Orchestrator.Collections do
     attrs = Facet.changed(in_force, attrs)
 
     with {:ok, level} <- Facet.change(facet, Map.fetch!(owner, field), attrs),
-         do: owner |> Ecto.Changeset.change([{field, level}]) |> Repo.update()
+         do: owner |> Ecto.Changeset.change([{field, level}]) |> save()
   end
 
   @doc "Print a photo like the rest of its collection again."
-  def clear_print(%Item{} = item), do: item |> Ecto.Changeset.change(print: nil) |> Repo.update()
+  def clear_print(%Item{} = item), do: item |> Ecto.Changeset.change(print: nil) |> save()
 
   @doc "Which of these photos are in the collection."
   def among(%Collection{id: id}, photo_ids) do

@@ -82,7 +82,8 @@ defmodule OrchestratorWeb.CollectionsLive do
   end
 
   def handle_event("delete", _params, socket) do
-    {:ok, collection} = Collections.delete(socket.assigns.collection)
+    collection = socket.assigns.collection
+    {:ok, _} = Collections.delete(collection)
 
     {:noreply,
      socket
@@ -111,9 +112,9 @@ defmodule OrchestratorWeb.CollectionsLive do
       {:ok, _item} ->
         {:noreply, load_items(socket)}
 
-      # Halfway through typing a number.
+      # Halfway through typing a number, or another window deleted it.
       {:error, _} ->
-        {:noreply, socket}
+        {:noreply, catch_up(socket)}
     end
   end
 
@@ -122,7 +123,7 @@ defmodule OrchestratorWeb.CollectionsLive do
 
   def handle_event("print_like_rest", _params, socket) do
     if item = find(socket, socket.assigns.picked), do: Collections.clear_print(item)
-    {:noreply, load_items(socket)}
+    {:noreply, catch_up(socket)}
   end
 
   def handle_event("move", %{"id" => id, "step" => step}, socket) when step in ["-1", "1"] do
@@ -154,6 +155,20 @@ defmodule OrchestratorWeb.CollectionsLive do
   def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
   defp find(socket, id), do: Enum.find(socket.assigns.items, &("#{&1.id}" == "#{id}"))
+
+  # To what other windows have done.
+  defp catch_up(socket) do
+    case Collections.get(socket.assigns.collection.id) do
+      nil ->
+        socket
+        |> put_flash(:error, "That collection doesn't exist any more.")
+        |> push_navigate(to: ~p"/collections")
+
+      collection ->
+        socket = socket |> assign(:collection, collection) |> load_items()
+        if find(socket, socket.assigns.picked), do: socket, else: assign(socket, :picked, nil)
+    end
+  end
 
   defp load_items(socket) do
     collection = socket.assigns.collection

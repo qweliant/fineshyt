@@ -141,6 +141,19 @@ for folder, folders, names in os.walk(args.folder):
             files[stem(name)].append(path)
 
 
+def by_name(photo, paths):
+    """The best of them, unless it clearly shows something else."""
+    path = best(paths)
+    try:
+        # A RAW developed very differently can score low, but not this low.
+        # -1 is when one of them is blank, which says nothing.
+        if -1 < likeness(picture(photo[1]), picture(path)) < 0.5:
+            return "different picture"
+    except Exception:
+        pass
+    return path
+
+
 def match(photo):
     _, file_path, source, captured, _ = photo
     if source and os.path.isfile(source):
@@ -154,7 +167,7 @@ def match(photo):
     if not paths:
         return "not found"
     if not captured:
-        return "unsure" if renamed or not same_photo(paths) else best(paths)
+        return "unsure" if renamed or not same_photo(paths) else by_name(photo, paths)
     when = datetime.fromisoformat(captured).replace(tzinfo=None)
     dates = {p: taken(p) for p in paths}
     agree = [p for p, d in dates.items() if d and abs((d - when).total_seconds()) <= 1]
@@ -162,7 +175,7 @@ def match(photo):
     if agree:
         return best(agree)
     if undated:
-        return "unsure" if renamed or not same_photo(undated) else best(undated)
+        return "unsure" if renamed or not same_photo(undated) else by_name(photo, undated)
     return "other date"
 
 

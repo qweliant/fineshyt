@@ -162,7 +162,7 @@ defmodule Orchestrator.Photos do
   @doc """
   What `Orchestrator.Originals` needs of every photo that isn't rejected. Takes
   what `list_photos/1` does to narrow them, `:ids`, and `:at_least` a number of
-  stars. Keeps the collection's or the ids' order.
+  stars. In the order of the ids, the collection, or else `:sort`.
   """
   def list_for_export(opts) do
     filter = opts[:filter] || :all
@@ -171,13 +171,14 @@ defmodule Orchestrator.Photos do
       base_query(filter)
       |> apply_filter(filter)
       |> narrow(opts)
-      |> order_by([p], p.id)
+      |> then(&if(opts[:sort], do: apply_sort(&1, opts[:sort]), else: order_by(&1, [p], p.id)))
       |> select([p], struct(p, [:id, :source_path, :file_path]))
       |> Repo.all()
 
     cond do
       opts[:ids] -> in_order(photos, opts[:ids])
       opts[:collection] -> in_order(photos, collection_order(opts[:collection]))
+      opts[:sort] == :vibe_desc -> in_order(photos, rank_by_tags(opts, tag_affinity_profile()))
       true -> photos
     end
   end
@@ -194,6 +195,16 @@ defmodule Orchestrator.Photos do
         order_by: [m.position, m.id],
         select: m.photo_id
     )
+  end
+
+  @doc "Ids of the photos that `list_photos/1` would narrow to, the best liked tags first."
+  def rank_by_tags(opts, profile) do
+    list_for_vibe_ranking(opts)
+    |> Enum.sort_by(
+      fn {_id, tags, pref} -> {vibe_score_for_tags(tags, profile) || -1, pref || -1} end,
+      :desc
+    )
+    |> Enum.map(&elem(&1, 0))
   end
 
   @doc """
@@ -213,6 +224,7 @@ defmodule Orchestrator.Photos do
     base_query(filter)
     |> apply_filter(filter)
     |> narrow(opts)
+    |> order_by([p], desc: p.id)
     |> select([p], {p.id, p.suggested_tags, p.preference_score})
     |> Repo.all()
   end
@@ -356,10 +368,11 @@ defmodule Orchestrator.Photos do
   # Every word has to match, in any order and any field. Matching from the
   # start of a word keeps "cat" from finding "location".
   defp apply_search(q, search) do
-    search
-    |> String.downcase()
-    |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
-    |> Enum.reduce(q, fn word, q ->
+    words = search |> String.downcase() |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
+    # Only punctuation finds nothing, rather than everything.
+    q = if words == [] and String.trim(search) != "", do: where(q, false), else: q
+
+    Enum.reduce(words, q, fn word, q ->
       starts_word = "% #{singular(word)}%"
 
       # "7523" should find DSC7523, where the number doesn't start a word.
@@ -400,18 +413,19 @@ defmodule Orchestrator.Photos do
     end
   end
 
-  defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at)
+  # By id in the end, or photos that tie could be on two pages, or none.
+  defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :rating_desc),
-    do: order_by(q, [p], desc_nulls_last: p.user_rating, desc: p.inserted_at)
+    do: order_by(q, [p], desc_nulls_last: p.user_rating, desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :preference_desc),
-    do: order_by(q, [p], desc_nulls_last: p.preference_score, desc: p.inserted_at)
+    do: order_by(q, [p], desc_nulls_last: p.preference_score, desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :preference_asc),
-    do: order_by(q, [p], asc_nulls_last: p.preference_score, desc: p.inserted_at)
+    do: order_by(q, [p], asc_nulls_last: p.preference_score, desc: p.inserted_at, desc: p.id)
 
-  defp apply_sort(q, _), do: order_by(q, [p], desc: p.inserted_at)
+  defp apply_sort(q, _), do: order_by(q, [p], desc: p.inserted_at, desc: p.id)
 
   defp paginate(q, :all), do: q
 
@@ -473,6 +487,9 @@ defmodule Orchestrator.Photos do
     * `Ecto.NoResultsError` if the photo does not exist.
   """
   def get_photo!(id), do: Repo.get!(Photo, id)
+
+  @doc "Whether the photo is still there. Emptying Rejected deletes them for good."
+  def exists?(id), do: Repo.exists?(from p in Photo, where: p.id == ^id)
 
   @doc """
   Set the user's 1–5 star rating on a photo.

@@ -33,7 +33,8 @@ defmodule OrchestratorWeb.CollectDialog do
      |> assign(
        collections: Collections.list(),
        counts: Collections.counts(assigns.photo_ids),
-       projects: Photos.list_projects(),
+       # Theirs too: a rejected photo can have the only one of its project.
+       projects: Enum.sort(Enum.uniq(Photos.list_projects() ++ List.delete(projects, ""))),
        # The one they're all in, or :mixed.
        was_in: if(match?([_], projects), do: hd(projects), else: :mixed),
        # collection id => put them in or take them out, where that was clicked.
@@ -98,6 +99,9 @@ defmodule OrchestratorWeb.CollectDialog do
 
   # Returns the new collection, if any, and what happened, in words.
   defp save(%{photo_ids: ids, form: form} = assigns) do
+    if form["project"] == "new" and String.trim(form["new_project"]) == "",
+      do: Repo.rollback("Name the new project, or choose another.")
+
     new =
       if String.trim(form["name"]) != "" do
         case Collections.create(Map.take(form, ["name", "type"])) do
@@ -108,7 +112,14 @@ defmodule OrchestratorWeb.CollectDialog do
 
     removed = Enum.filter(assigns.collections, &(assigns.changes[&1.id] == false))
     added = Enum.filter(assigns.collections, &assigns.changes[&1.id]) ++ List.wrap(new)
-    for c <- added, do: Collections.add(c, ids)
+
+    for c <- added do
+      Collections.get(c.id) ||
+        Repo.rollback("“#{c.name}” was deleted in the meantime. Untick it.")
+
+      Collections.add(c, ids)
+    end
+
     for c <- removed, do: Collections.remove(c, ids)
 
     project = chosen_project(form)

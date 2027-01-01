@@ -52,7 +52,7 @@ def _image(fp: BinaryIO | Path) -> Original:
             width, height = height, width
         bits = None
         if kind == "tiff":
-            bits = img.tag_v2.get(258)
+            bits = img.tag_v2.get(258, 1)
             bits = max(bits) if isinstance(bits, tuple) else bits
         elif kind in ("jpeg", "mpo", "webp"):
             bits = 8

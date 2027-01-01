@@ -34,12 +34,14 @@ defmodule Orchestrator.Photos.Original do
     |> validate_number(:height, greater_than: 0)
   end
 
-  @doc "From the AI worker's answer. `nil` if it isn't usable, so it never stops an import."
+  @doc """
+  From the AI worker's answer. `nil` if it isn't usable, so it never stops an
+  import. Anything wrong with the parts that only help is left out.
+  """
   def new(%{} = attrs) do
-    case apply_action(changeset(%__MODULE__{}, attrs), :insert) do
-      {:ok, original} -> original
-      {:error, _} -> nil
-    end
+    changeset = changeset(%__MODULE__{}, attrs)
+    needed = Keyword.take(changeset.errors, [:width, :height, :format])
+    if needed == [], do: apply_changes(changeset)
   end
 
   def new(_), do: nil

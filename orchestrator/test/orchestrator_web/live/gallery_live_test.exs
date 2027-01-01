@@ -74,7 +74,7 @@ defmodule OrchestratorWeb.GalleryLiveTest do
         do: assert({q, count.(q)} == {q, 1})
 
     for q <- ["cat", "flower quiet", "uploading", "%"],
-        do: assert({q, count.(q)} == {q, if(q == "%", do: 2, else: 0)})
+        do: assert({q, count.(q)} == {q, 0})
   end
 
   test "kind and stars combine, and clear together", %{conn: conn} do

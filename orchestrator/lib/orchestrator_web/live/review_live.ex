@@ -23,6 +23,8 @@ defmodule OrchestratorWeb.ReviewLive do
   alias Orchestrator.Photos
   alias OrchestratorWeb.CollectDialog
 
+  @gone "That photo was deleted in another window."
+
   @impl Phoenix.LiveView
   def mount(params, _session, socket) do
     {:ok,
@@ -39,8 +41,18 @@ defmodule OrchestratorWeb.ReviewLive do
        undo: []
      )
      |> load_queue(parse_mode(params["mode"]))
-     |> go_to(0)}
+     |> go_to(0)
+     |> attach_hook(:still_there, :handle_event, &still_there/3)}
   end
+
+  # Another window may have deleted the photo on screen for good.
+  defp still_there(_event, _params, %{assigns: %{photo: %{id: id}, index: index}} = socket) do
+    if Photos.exists?(id),
+      do: {:cont, socket},
+      else: {:halt, socket |> assign(:collecting, nil) |> go_to(index) |> assign(:notice, @gone)}
+  end
+
+  defp still_there(_event, _params, socket), do: {:cont, socket}
 
   defp parse_mode("rate"), do: :rate
   defp parse_mode(_), do: :cull
@@ -140,15 +152,12 @@ defmodule OrchestratorWeb.ReviewLive do
     do: {:noreply, set_project(socket, "", "Taken out of its project")}
 
   @impl Phoenix.LiveView
-  def handle_info({:collected, message, _new}, %{assigns: %{photo: photo}} = socket) do
+  def handle_info({:collected, message, _new}, socket) do
+    # Shows the photo again, as it may have a new project.
     {:noreply,
-     assign(socket,
-       collecting: nil,
-       notice: message,
-       # It may have a new project.
-       photo: Photos.get_photo!(photo.id),
-       projects: Photos.list_projects()
-     )}
+     socket
+     |> go_to(socket.assigns.index)
+     |> assign(collecting: nil, notice: message, projects: Photos.list_projects())}
   end
 
   def handle_info(:close_collect, socket), do: {:noreply, assign(socket, :collecting, nil)}
@@ -209,8 +218,11 @@ defmodule OrchestratorWeb.ReviewLive do
   defp undo(%{assigns: %{undo: []}} = socket), do: socket
 
   defp undo(%{assigns: %{undo: [last | rest]}} = socket) do
+    there? = Photos.exists?(last.id)
+
     result =
       case last.change do
+        _ when not there? -> {:error, :gone}
         :reject -> Photos.restore_photo(last.id)
         {:rating, stars} -> save_rating(last.id, stars)
       end

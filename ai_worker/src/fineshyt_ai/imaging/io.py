@@ -5,6 +5,10 @@ from typing import BinaryIO
 import numpy as np
 from PIL import Image, ImageOps
 
+# Pillow refuses over 179 megapixels, in case a stranger sent the file. These are
+# the user's own, and a large scan or panorama is that size. Refuses twice this.
+Image.MAX_IMAGE_PIXELS = 500_000_000
+
 RAW_EXTS = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2",
     ".pef", ".srw", ".x3f", ".3fr", ".erf", ".mef", ".mos", ".nrw", ".raw",
