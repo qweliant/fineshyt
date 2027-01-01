@@ -25,7 +25,7 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
     toggle = &(view |> element("#collect button[phx-value-id='#{&1.id}']") |> render_click())
 
     # One photo, into a new collection.
-    view |> element("#photo-#{rose.id} button", "+ Collection") |> render_click()
+    view |> element("#photo-#{rose.id} button", "Add to…") |> render_click()
     assert create.(%{"name" => " "}) =~ "Give it a name."
     create.(%{"name" => "Orange flowers", "type" => "print"})
     assert render(view) =~ "Added to your new collection “Orange flowers”."
@@ -34,7 +34,7 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
 
     # A selection, into that one. It's in when all of them are.
     for p <- [rose, lily], do: render_click(view, "toggle_select", %{"id" => "#{p.id}"})
-    view |> element("button", "Add to collection") |> render_click()
+    view |> element("button[phx-click=collect]:not([phx-value-id])") |> render_click()
     assert render(view) =~ "has 1 of them"
     toggle.(orange)
     assert has_element?(view, "#collect button[aria-pressed=true]", "Orange flowers")
@@ -43,7 +43,7 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
 
     # In the full view, where typing a name mustn't reject the photo.
     render_click(view, "open_photo", %{"id" => "#{tulip.id}"})
-    view |> element("#photo-viewer button", "Add to collection") |> render_click()
+    view |> element("#photo-viewer button", "Add to…") |> render_click()
     render_keydown(view, "viewer_key", %{"key" => "x"})
     assert Photos.get_photo!(tulip.id).curation_status != "rejected"
     toggle.(orange)

@@ -346,7 +346,7 @@ defmodule OrchestratorWeb.ExportPanel do
                 disabled={String.trim(@folder) == "" or (@check != nil and @check.ready == 0)}
                 class="rounded-full bg-kitty px-8 py-3 text-base font-bold transition-colors hover:bg-[#ff9fb6] disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Export {@check && @check.ready > 0 && photos(@check.ready)}
+                Export {if @check && @check.ready > 0, do: photos(@check.ready)}
               </button>
               <span class="text-ink-soft">
                 <span :if={@collection && Sheet.new(@collection, [])}>
@@ -400,9 +400,8 @@ defmodule OrchestratorWeb.ExportPanel do
           If you've moved them, find them below.
         </p>
         <p :if={@check.unknown > 0}>
-          Fineshyt doesn't know where the {if @check.unknown == 1, do: "original", else: "originals"} of {photos(
-            @check.unknown
-          )} {if @check.unknown == 1, do: "is", else: "are"}. They were imported before it kept track.
+          {photos(@check.unknown)} came in before Fineshyt kept track of originals, so it doesn't
+          know where {if @check.unknown == 1, do: "that one is", else: "those are"}.
         </p>
         <p :if={@files == :originals and searching?(@search)}>
           Looking for them now. This updates when it's done.

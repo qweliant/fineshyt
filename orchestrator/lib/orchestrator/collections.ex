@@ -159,6 +159,18 @@ defmodule Orchestrator.Collections do
     |> MapSet.new()
   end
 
+  @doc "The names of the collections a photo is in."
+  def names(photo_id) do
+    Repo.all(
+      from c in Collection,
+        join: m in Item,
+        on: m.collection_id == c.id,
+        where: m.photo_id == ^photo_id,
+        order_by: fragment("lower(?)", c.name),
+        select: c.name
+    )
+  end
+
   @doc "How many of these photos each collection has, by collection id."
   def counts(photo_ids) do
     from(m in Item,

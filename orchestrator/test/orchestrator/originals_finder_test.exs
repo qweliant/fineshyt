@@ -102,7 +102,7 @@ defmodule Orchestrator.OriginalsFinderTest do
     {:ok, view, _} = live(conn, "/projects?p=P&export=1")
     html = render_async(view, 2_000)
     assert html =~ "0 of 1 photo can be exported right now."
-    assert html =~ "know where the original of 1 photo is"
+    assert html =~ "1 photo came in before Fineshyt kept track"
     assert has_element?(view, "#export-form button[type=submit][disabled]")
 
     search(dir)

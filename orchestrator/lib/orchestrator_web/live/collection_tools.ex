@@ -86,11 +86,11 @@ defmodule OrchestratorWeb.CollectionTools do
     >
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p :if={!@item}>
-          <b>All photos.</b>{" "}
+          <b class="mr-1">All photos.</b>
           <span class="text-ink-soft">Click one to make it different from the rest.</span>
         </p>
         <p :if={@item}>
-          <b>Just the one you clicked.</b>{" "}
+          <b class="mr-1">Just the one you clicked.</b>
           <span class="text-ink-soft">The others stay as they are.</span>
         </p>
         <div :if={@item} class="flex gap-2">

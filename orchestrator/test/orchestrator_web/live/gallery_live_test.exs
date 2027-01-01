@@ -127,12 +127,50 @@ defmodule OrchestratorWeb.GalleryLiveTest do
     assert Photos.get_photo!(b.id).curation_status == "pending"
   end
 
-  test "a new project is suggested on other photos right away", %{conn: conn} do
-    [a, _b] = [photo("a"), photo("b")]
-    {:ok, view, _} = live(conn, "/gallery")
-    view |> form("#photo-#{a.id} form", project: "Garden") |> render_submit()
+  test "rate, clear, pick and reject from the thumbnail, without it moving", %{conn: conn} do
+    [a, b] = [photo("a", %{subject: "A cat", project: "Pets"}), photo("b")]
+    {:ok, view, html} = live(conn, "/gallery")
+    assert html =~ "A cat"
+    assert view |> element("#photo-#{a.id}") |> render() =~ "Pets"
+    order = fn -> Regex.scan(~r/id="photo-(\d+)"/, render(view), capture: :all_but_first) end
+    before = order.()
 
-    assert has_element?(view, "#project-names option[value=Garden]")
-    assert has_element?(view, "input[name=project][list=project-names]")
+    view |> element("#photo-#{a.id} button[aria-label='Rate 4']") |> render_click()
+    assert Photos.get_photo!(a.id).user_rating == 4
+    view |> element("#photo-#{a.id} button[aria-label='Clear rating']") |> render_click()
+    assert Photos.get_photo!(a.id).user_rating == nil
+    view |> element("#photo-#{a.id} button[aria-label=Pick]") |> render_click()
+    assert Photos.get_photo!(a.id).manual_match
+    assert order.() == before
+
+    view |> element("#photo-#{b.id}") |> render_keydown(%{"key" => "x"})
+    refute has_element?(view, "#photo-#{b.id}")
+    assert has_element?(view, "#photo-#{a.id}")
+    assert Photos.get_photo!(b.id).curation_status == "rejected"
+  end
+
+  test "the viewer has the details, tags and project, and typing isn't a shortcut", %{conn: conn} do
+    a = photo("a", %{subject: "A cat", lighting_critique: "Soft", suggested_tags: ["pet"]})
+    photo("b")
+    {:ok, view, _} = live(conn, "/gallery")
+    view |> element("#photo-#{a.id} button[phx-click=open_photo]") |> render_click()
+    assert view |> element("#photo-details") |> render() =~ "Soft"
+
+    render_keydown(element(view, "#photo-viewer"), %{"key" => "x", "typing" => true})
+    view |> form("#photo-details form", %{"tag" => "fluffy"}) |> render_submit()
+    assert has_element?(view, "#photo-details span", "fluffy")
+    view |> element("#photo-details button[phx-value-tag=pet]") |> render_click()
+    photo = Photos.get_photo!(a.id)
+    assert {photo.suggested_tags, photo.curation_status} == {["fluffy"], "pending"}
+
+    view |> element("#photo-details button[phx-click=collect]") |> render_click()
+    assert view |> form("#project-form", project: " Garden ") |> render_submit() =~ "In “Garden”."
+    assert Photos.get_photo!(a.id).project == "Garden"
+    view |> element("#collect button", "Done") |> render_click()
+    assert view |> element("#photo-details") |> render() =~ "Garden"
+
+    view |> element("#photo-details button", "Delete from Fineshyt") |> render_click()
+    refute has_element?(view, "#photo-#{a.id}")
+    assert view |> element("#photo-viewer img") |> render() =~ "/uploads/b.jpg"
   end
 end

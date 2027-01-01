@@ -58,8 +58,12 @@ defmodule OrchestratorWeb.GalleryLiveHelpersTest do
     end
 
     test "all scores tied → tie-break by ordering" do
-      keeper = photo(sharpness_score: 80, exposure_score: 80, technical_score: 80, preference_score: 50)
-      runner = photo(sharpness_score: 80, exposure_score: 80, technical_score: 80, preference_score: 50)
+      keeper =
+        photo(sharpness_score: 80, exposure_score: 80, technical_score: 80, preference_score: 50)
+
+      runner =
+        photo(sharpness_score: 80, exposure_score: 80, technical_score: 80, preference_score: 50)
+
       r = GalleryLive.survey_reason(:burst, [keeper, runner])
       assert r.type == :tie
       assert r.text =~ "All scores tied"
@@ -88,9 +92,14 @@ defmodule OrchestratorWeb.GalleryLiveHelpersTest do
 
   describe "metric_leaders/1" do
     test "picks the unique top scorer for each metric" do
-      p1 = photo(sharpness_score: 80, exposure_score: 60, technical_score: 70, preference_score: 50)
-      p2 = photo(sharpness_score: 70, exposure_score: 90, technical_score: 75, preference_score: 50)
-      p3 = photo(sharpness_score: 60, exposure_score: 50, technical_score: 65, preference_score: 80)
+      p1 =
+        photo(sharpness_score: 80, exposure_score: 60, technical_score: 70, preference_score: 50)
+
+      p2 =
+        photo(sharpness_score: 70, exposure_score: 90, technical_score: 75, preference_score: 50)
+
+      p3 =
+        photo(sharpness_score: 60, exposure_score: 50, technical_score: 65, preference_score: 80)
 
       assert %{sharp: 0, exp: 1, tech: 1, pref: 2} = GalleryLive.metric_leaders([p1, p2, p3])
     end
