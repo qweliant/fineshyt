@@ -33,7 +33,7 @@ defmodule OrchestratorWeb.ReviewLive do
        project_input: "",
        advance?: false,
        show_help: false,
-       # Ids in the "Add to collection" window, or nil when it's closed.
+       # Ids in the "Add to…" window, or nil when it's closed.
        collecting: nil,
        # What can be undone, latest first.
        undo: []
@@ -140,7 +140,11 @@ defmodule OrchestratorWeb.ReviewLive do
     do: {:noreply, set_project(socket, "", "Taken out of its project")}
 
   @impl Phoenix.LiveView
-  def handle_info(:collected, socket), do: {:noreply, socket}
+  # It may have a new project.
+  def handle_info(:collected, %{assigns: %{photo: photo}} = socket) do
+    {:noreply,
+     assign(socket, photo: Photos.get_photo!(photo.id), projects: Photos.list_projects())}
+  end
 
   def handle_info({:collected_in, collection}, socket) do
     {:noreply,
@@ -599,7 +603,7 @@ defmodule OrchestratorWeb.ReviewLive do
           phx-click="collect"
           class="w-full rounded-full border border-line px-5 py-2.5 font-semibold transition-colors hover:bg-kitty-soft"
         >
-          Add to collection
+          Add to…
         </button>
       </div>
     </aside>

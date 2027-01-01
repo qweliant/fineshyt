@@ -186,7 +186,7 @@ defmodule OrchestratorWeb.ReviewLiveTest do
     refute has_element?(view, "[phx-window-keydown]")
     assert has_element?(view, "#review[phx-hook]")
 
-    click(view, "button", "Add to collection")
+    click(view, "button", "Add to…")
     for key <- ~w(x 5 p z ?), do: key(view, key)
     assert %{curation_status: "complete", user_rating: nil} = Photos.get_photo!(a.id)
     refute has_element?(view, "#review-help")
@@ -208,13 +208,13 @@ defmodule OrchestratorWeb.ReviewLiveTest do
     {:ok, prints} = Collections.create(%{name: "Prints"})
     view = review(conn)
 
-    click(view, "button", "Add to collection")
+    click(view, "button", "Add to…")
     click(view, "#collect-dialog button", "Prints")
     assert MapSet.member?(MapSet.new(Collections.among(prints, [a.id])), a.id)
     click(view, "#collect-dialog button", "Done")
     refute has_element?(view, "#collect-dialog")
 
-    click(view, "button", "Add to collection")
+    click(view, "button", "Add to…")
     view |> form("#collect-form", name: "Orange flowers") |> render_submit()
     refute has_element?(view, "#collect-dialog")
     assert render(view) =~ "Added to your new collection Orange flowers"

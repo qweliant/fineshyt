@@ -171,7 +171,7 @@ defmodule OrchestratorWeb.CollectDialog do
         </form>
 
         <form
-          id="project-form"
+          id="collect-project-form"
           phx-submit="project"
           phx-target={@myself}
           class="mt-6 border-t border-line pt-5"
