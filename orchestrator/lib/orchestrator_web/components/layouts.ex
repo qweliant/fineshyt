@@ -75,7 +75,7 @@ defmodule OrchestratorWeb.Layouts do
   @doc "The header on every light page: wordmark, navigation and flash messages."
   attr :active, :atom,
     required: true,
-    values: [:import, :gallery, :projects, :collections, :settings, :report]
+    values: [:import, :gallery, :review, :projects, :collections, :settings, :report]
 
   attr :flash, :map, required: true
 
@@ -90,7 +90,7 @@ defmodule OrchestratorWeb.Layouts do
         <nav class="flex flex-wrap items-center gap-1 font-sans text-sm">
           <.nav_link to={~p"/"} active={@active == :import}>Import</.nav_link>
           <.nav_link to={~p"/gallery"} active={@active == :gallery}>Gallery</.nav_link>
-          <.nav_link to={~p"/review"}>Review</.nav_link>
+          <.nav_link to={~p"/review"} active={@active == :review}>Review</.nav_link>
           <.nav_link to={~p"/projects"} active={@active == :projects}>Projects</.nav_link>
           <.nav_link to={~p"/collections"} active={@active == :collections}>Collections</.nav_link>
           <.nav_link to={~p"/settings"} active={@active == :settings}>Settings</.nav_link>

@@ -31,7 +31,7 @@ defmodule Orchestrator.Photos do
     * **Soft-delete lifecycle** — `delete_photo/1` (hard), `reject_photo/1`
       (soft), `restore_photo/1`, `empty_trash/0`
     * **Bulk** — `bulk_set_project/2`, `bulk_reject/1`
-    * **Cull / rate workflow** — `list_cull_queue/1`, `list_rate_queue/1`,
+    * **Cull / rate workflow** — `cull_queue_ids/0`, `rate_queue_ids/0`,
       `count_pending_cull/0`, `count_rated/0`, `count_rejected/0`
     * **Vibe scoring** — `tag_affinity_profile/0`, `vibe_score/2`
   """
@@ -1237,64 +1237,25 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Fetch the cull queue — photos in the library but
-  not yet rated or rejected by the user.
-
-  Returned oldest first (FIFO) so the queue drains predictably as the user
-  works through it in the loupe view.
-
-  ## Parameters
-
-    * `opts` — keyword list:
-      * `:limit` — max rows returned (default `500`).
-
-  ## Returns
-
-    * `[%Photo{}]`
-
-  ## Examples
-
-      Orchestrator.Photos.list_cull_queue(limit: 50)
+  Ids of the photos still to be rated or rejected, the likeliest favourites
+  first. Just ids, because the queue can hold the whole library.
   """
-  def list_cull_queue(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 500)
-
+  def cull_queue_ids do
     Repo.all(
       from p in Photo,
         where: p.curation_status in @usable and is_nil(p.user_rating),
         order_by: [desc_nulls_last: p.preference_score, desc: p.inserted_at],
-        limit: ^limit
+        select: p.id
     )
   end
 
-  @doc """
-  Fetch the rate queue — photos already given a user rating.
-
-  Sorted ascending by `user_rating` so the user re-examines borderline
-  1★/2★ shots first. Used in the loupe view's `:rate` mode for the second
-  pass after culling.
-
-  ## Parameters
-
-    * `opts` — keyword list:
-      * `:limit` — max rows returned (default `500`).
-
-  ## Returns
-
-    * `[%Photo{}]`
-
-  ## Examples
-
-      Orchestrator.Photos.list_rate_queue()
-  """
-  def list_rate_queue(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 500)
-
+  @doc "Ids of the rated photos, lowest rating first."
+  def rate_queue_ids do
     Repo.all(
       from p in Photo,
         where: p.curation_status in @usable and not is_nil(p.user_rating),
         order_by: [asc: p.user_rating, desc: p.inserted_at],
-        limit: ^limit
+        select: p.id
     )
   end
 

@@ -90,7 +90,7 @@ defmodule Orchestrator.IngestTest do
              Photos.list_photos()
 
     assert_received {:photo_ready, _}
-    assert [%{id: id}] = Photos.list_cull_queue()
+    assert [id] = Photos.cull_queue_ids()
     assert id == photo.id
     assert_enqueued(worker: EmbeddingWorker, args: %{photo_id: photo.id})
     assert_enqueued(worker: AiCurationWorker, args: %{file_path: photo.file_path})
