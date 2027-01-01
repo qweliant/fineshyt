@@ -1,0 +1,57 @@
+name: Tests
+
+# Runs for open pull requests, when they're opened and on each push to them.
+# Installers are built by release.yml, for version tags or when started by hand.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push makes the run before it pointless.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: orchestrator
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      # The versions release.yml ships with.
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28.0"
+          elixir-version: "1.19.5"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            orchestrator/deps
+            orchestrator/_build/test
+          key: tests-${{ runner.os }}-otp28.0-ex1.19.5-${{ hashFiles('orchestrator/mix.lock') }}
+      # cwebp, for the blog export's tests.
+      - run: sudo apt-get update -q && sudo apt-get install -yq webp
+      - run: mix do local.hex --force + local.rebar --force
+      - run: mix deps.get --check-locked
+      - run: mix compile --warnings-as-errors
+      - run: mix test
+
+  ai-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ai_worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: ai_worker/uv.lock
+      - run: uv run --frozen --no-dev --python 3.12 --with pytest python -m pytest -q test

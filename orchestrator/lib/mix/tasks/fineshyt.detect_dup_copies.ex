@@ -29,8 +29,8 @@ defmodule Mix.Tasks.Fineshyt.DetectDupCopies do
       (`curation_status = "rejected"`). Reversible from the gallery's
       Rejected tab.
 
-  Same data lives behind the gallery's **Copies** tab — clicking
-  "Detect Copies" there enqueues the equivalent Oban job
+  Same data lives behind the gallery's **Copies** link — clicking
+  "Find copies" there enqueues the equivalent Oban job
   (`DupDetectionWorker`). This task exists for CLI runs (no Phoenix +
   Oban needed).
   """

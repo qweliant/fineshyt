@@ -25,6 +25,8 @@ defmodule Orchestrator.Application do
       # {Orchestrator.Worker, arg},
       # Start the Finch HTTP client for sending emails
       {Finch, name: Orchestrator.Finch},
+      {Task.Supervisor, name: Orchestrator.TaskSupervisor},
+      Orchestrator.Originals,
 
       # Before Oban, so recovered jobs aren't confused with newly started ones
       %{id: :rescue_jobs, start: {__MODULE__, :rescue_interrupted_jobs, []}},

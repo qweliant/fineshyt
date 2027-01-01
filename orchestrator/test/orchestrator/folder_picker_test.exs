@@ -4,20 +4,21 @@ defmodule Orchestrator.FolderPickerTest do
   alias Orchestrator.FolderPicker
 
   test "each OS gets its own dialog" do
-    assert {"osascript", _} = FolderPicker.command({:unix, :darwin})
-    assert {"zenity", _} = FolderPicker.command({:unix, :linux})
-    assert {"powershell.exe", args} = FolderPicker.command({:win32, :nt})
+    assert {"osascript", _} = FolderPicker.command({:unix, :darwin}, "Pick one")
+    assert {"zenity", _} = FolderPicker.command({:unix, :linux}, "Pick one")
+    assert {"powershell.exe", args} = FolderPicker.command({:win32, :nt}, "Pick one")
 
     script =
       args |> List.last() |> Base.decode64!() |> :unicode.characters_to_binary({:utf16, :little})
 
     assert script =~ "FolderBrowserDialog"
+    assert script =~ "Description = 'Pick one'"
   end
 
   test "a missing dialog program is reported, not raised" do
     if System.find_executable("powershell.exe") == nil do
       refute FolderPicker.available?({:win32, :nt})
-      assert FolderPicker.pick({:win32, :nt}) == :unavailable
+      assert FolderPicker.pick("Pick one", {:win32, :nt}) == :unavailable
     end
   end
 

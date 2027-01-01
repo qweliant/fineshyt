@@ -1,23 +1,35 @@
 defmodule OrchestratorWeb.ProjectsLive do
   use OrchestratorWeb, :live_view
 
-  alias Orchestrator.Photos
+  alias Orchestrator.{Collections, Photos}
+  alias OrchestratorWeb.ExportPanel
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
-    if connected?(socket), do: Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(Orchestrator.PubSub, "photo_updates")
+      ExportPanel.subscribe()
+    end
 
     {:ok,
      socket
      |> assign(:selected_project, nil)
      |> assign(:project_photos, [])
-     |> assign(:projects, Photos.list_projects_with_covers())}
+     |> assign(:project_count, 0)
+     |> assign(:projects, Photos.list_projects_with_covers())
+     |> assign(:export_open, false)
+     |> assign(:collections, [])}
   end
 
   @impl Phoenix.LiveView
-  def handle_params(%{"p" => project}, _uri, socket) do
-    photos = Photos.list_photos(filter: :all, project: project, sort: :score_desc, page: 1)
-    {:noreply, socket |> assign(:selected_project, project) |> assign(:project_photos, photos)}
+  def handle_params(%{"p" => project} = params, _uri, socket) do
+    {:noreply,
+     socket
+     |> assign(
+       selected_project: project,
+       export_open: params["export"] == "1"
+     )
+     |> load_project()}
   end
 
   def handle_params(_params, _uri, socket) do
@@ -29,13 +41,22 @@ defmodule OrchestratorWeb.ProjectsLive do
   @impl Phoenix.LiveView
   def handle_event("remove_from_project", %{"id" => id}, socket) do
     Photos.set_project(String.to_integer(id), "")
-    project = socket.assigns.selected_project
-    photos = Photos.list_photos(filter: :all, project: project, sort: :score_desc, page: 1)
 
-    {:noreply,
-     socket
-     |> assign(:project_photos, photos)
-     |> assign(:projects, Photos.list_projects_with_covers())}
+    {:noreply, socket |> load_project() |> assign(:projects, Photos.list_projects_with_covers())}
+  end
+
+  def handle_event("toggle_export", _params, socket),
+    do: {:noreply, update(socket, :export_open, &(not &1))}
+
+  defp load_project(socket) do
+    opts = [filter: :all, project: socket.assigns.selected_project]
+    photos = Photos.list_photos([sort: :score_desc, page: 1] ++ opts)
+
+    assign(socket,
+      project_photos: photos,
+      project_count: Photos.count_photos(opts),
+      collections: Collections.list_with_covers(socket.assigns.selected_project)
+    )
   end
 
   # ── pubsub ────────────────────────────────────────────────────────────────
@@ -45,13 +66,19 @@ defmodule OrchestratorWeb.ProjectsLive do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
+  def handle_info(:close_export, socket), do: {:noreply, assign(socket, :export_open, false)}
+  def handle_info({:export_note, note}, socket), do: {:noreply, put_flash(socket, :error, note)}
+
   def handle_info({:photo_ready, _id}, socket) do
     {:noreply, assign(socket, :projects, Photos.list_projects_with_covers())}
   end
 
-  def handle_info(_unhandled, socket), do: {:noreply, socket}
+  def handle_info(message, socket), do: {:noreply, ExportPanel.handle_message(message, socket)}
 
   # ── render ────────────────────────────────────────────────────────────────
+
+  defp photos(1), do: "1 photo"
+  defp photos(n), do: "#{n} photos"
 
   @impl Phoenix.LiveView
   def render(assigns) do
@@ -76,7 +103,7 @@ defmodule OrchestratorWeb.ProjectsLive do
                 {@selected_project}
               </h1>
               <p class="mt-2 font-sans text-sm text-ink-soft">
-                {length(@project_photos)} photo{if length(@project_photos) != 1, do: "s"}
+                {photos(@project_count)}
                 <span class="font-sans text-sm not-italic text-gray-400 ml-2">
                   ·
                   <.link
@@ -99,6 +126,42 @@ defmodule OrchestratorWeb.ProjectsLive do
               Hover over a photo in the gallery to add it to a project.
             </div>
           <% end %>
+          <button
+            :if={@selected_project && @project_count > 0}
+            type="button"
+            phx-click="toggle_export"
+            class="mt-4 shrink-0 rounded-full bg-kitty px-6 py-3 font-sans text-sm font-semibold transition hover:brightness-95 md:mt-0"
+          >
+            Export
+          </button>
+        </div>
+
+        <.live_component
+          module={ExportPanel}
+          id="export"
+          name={@selected_project || ""}
+          scope={[project: @selected_project, sort: :newest]}
+          open={@selected_project != nil and @export_open}
+        />
+
+        <div
+          :if={@selected_project && @project_count > 0}
+          class="mb-8 flex flex-wrap items-center gap-2 font-sans text-sm"
+        >
+          <span class="mr-1 text-ink-soft">Collections</span>
+          <.link
+            :for={%{collection: collection, count: count} <- @collections}
+            navigate={~p"/collections/#{collection.id}"}
+            class="rounded-full bg-kitty-soft px-4 py-1.5 transition-colors hover:brightness-95"
+          >
+            {collection.name} <span class="text-ink-soft">{count}</span>
+          </.link>
+          <.link
+            navigate={~p"/gallery?#{%{project: @selected_project, add_to: "new"}}"}
+            class="rounded-full border border-dashed border-line px-4 py-1.5 text-ink-soft transition-colors hover:border-kitty hover:text-ink"
+          >
+            + New collection
+          </.link>
         </div>
 
         <%!-- Project overview grid --%>

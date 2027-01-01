@@ -91,6 +91,7 @@ defmodule Orchestrator.Photos.Photo do
     # editor has touched it since.
     field :source_path, :string
     field :sidecar_synced_at, :naive_datetime
+    embeds_one :original, Orchestrator.Photos.Original, on_replace: :delete
 
     timestamps()
   end
@@ -144,7 +145,13 @@ defmodule Orchestrator.Photos.Photo do
       :source_path,
       :sidecar_synced_at
     ])
+    |> put_original(attrs)
     |> validate_inclusion(:user_rating, 1..5, message: "must be between 1 and 5")
     |> validate_required([:file_path])
   end
+
+  defp put_original(changeset, %{original: original}),
+    do: put_embed(changeset, :original, original)
+
+  defp put_original(changeset, _), do: changeset
 end

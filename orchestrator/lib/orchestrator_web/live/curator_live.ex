@@ -62,7 +62,7 @@ defmodule OrchestratorWeb.CuratorLive do
 
   @impl Phoenix.LiveView
   def handle_event("browse_directory", _params, socket) do
-    case FolderPicker.pick() do
+    case FolderPicker.pick("Select a folder to import") do
       {:ok, path} ->
         {:noreply, assign(socket, dir_path: path, import_error: nil)}
 

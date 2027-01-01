@@ -19,7 +19,10 @@ defmodule OrchestratorWeb.Router do
 
     live "/", CuratorLive
     live "/gallery", GalleryLive
+    live "/duplicates", DuplicatesLive
     live "/projects", ProjectsLive
+    live "/collections", CollectionsLive
+    live "/collections/:id", CollectionsLive
     live "/review", ReviewLive
     live "/logs", LogsLive
     live "/settings", SettingsLive

@@ -32,9 +32,9 @@ That's the whole stack native, so **Docker is no longer a prerequisite for anyth
 
 You point it at a directory on your hard drive. I've got about a TB of TIFFs on an external drive that had never been properly sorted. It randomly samples N files, converts whatever it finds down to workable JPEGs, and runs each one through the pipeline.
 
-Results go into a gallery. You can filter by match, no match, or everything. The whole thing updates in real-time while the jobs run. 
+Results go into a gallery. You can narrow it by project, collection, kind, stars and match. The whole thing updates in real-time while the jobs run. 
 
-The vision LLM's only job is objective metadata: subject, content type, mood, lighting critique, tags. It is deliberately *not* asked to judge style because that job belongs to you and the preference model. As you rate photos (1-5 stars), a CLIP embedding is computed for every photo and a Ridge regression model trained on your ratings produces a `preference_score` in [0, 100] that drifts toward what you actually like. The gallery's MATCH badge fires when `preference_score >= Photos.match_threshold()` (currently 70, sitting just under the median of 5★ photos). You can also chef's-pick any photo by hand with the `manual_match` flag — that override surfaces as a distinct "★ Chef's Pick" badge and always counts as a match regardless of the numeric score.
+The vision LLM's only job is objective metadata: subject, content type, mood, lighting critique, tags. It is deliberately *not* asked to judge style because that job belongs to you and the preference model. As you rate photos (1-5 stars), a CLIP embedding is computed for every photo and a Ridge regression model trained on your ratings produces a `preference_score` in [0, 100] that drifts toward what you actually like. The gallery's MATCH badge fires when `preference_score >= Photos.match_threshold()` (currently 70, sitting just under the median of 5★ photos). You can also pick any photo by hand (the ♥ under it, stored as `manual_match`); picks always count as a match regardless of the numeric score.
 
 Technical quality scoring runs during conversion. Sharpness (variance-of-Laplacian) and exposure (histogram clipping) are computed on the full-resolution source before it gets downsized, so you can sort and filter independent of style. This is still buggy and doesnt produce the best results for me but it is useful potentially for identifying technically sound photographs.
 
@@ -137,7 +137,7 @@ Elixir ↔ Python, HTTP + JSON, all POST:
 
 Errors are funneled through a structured payload — `{op, error_type, message, context, upstream?}` — with `openai.APIError` unwrapped so upstream status codes (404 / 413 / 429 / 503) survive the hop. The Elixir side parses the body in `AiCurationWorker.format_api_error/1`, records it in `error_logs`, and decides whether to retry.
 
-**User ↔ Orchestrator:** Phoenix LiveView at `/` (single-upload), `/gallery` (archive / rate / filter / chef's-pick / burst keep-reject / project assignment / export), and `/logs` (live error stream).
+**User ↔ Orchestrator:** Phoenix LiveView at `/` (single-upload), `/gallery` (archive / rate / filter / chef's-pick / project assignment / export), `/duplicates` (bursts and copies: keep the best, reject the rest), and `/logs` (live error stream).
 
 ### Operational ugliness (a sub-note on I)
 
@@ -266,6 +266,10 @@ mix fineshyt.quality_backfill --source /Volumes/Photos/originals
 
 # EXIF timestamps (needs originals — converted JPEGs have EXIF stripped)
 mix fineshyt.exif_backfill --source /Volumes/Photos/originals
+
+# Where each original is, with its size and file type, for print quality.
+# From the repo root. Only looks, until you add --write.
+ai_worker/.venv/bin/python scripts/backfill_originals.py /Volumes/Photos/originals
 ```
 
 ## Blog export

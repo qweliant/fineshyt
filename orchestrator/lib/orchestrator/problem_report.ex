@@ -52,9 +52,12 @@ defmodule Orchestrator.ProblemReport do
   ignores `mailto:` links on a Mac and would load GitHub in place of the app.
   It runs on the same computer, like `Orchestrator.FolderPicker`.
   """
-  def open(target) do
-    {program, args} = open_command(:os.type(), Map.fetch!(@links, target))
+  def open(target), do: run(open_command(:os.type(), Map.fetch!(@links, target)))
 
+  @doc "Show a folder on this computer."
+  def open_path(path), do: run(open_command(:os.type(), path))
+
+  defp run({program, args}) do
     with exe when is_binary(exe) <- System.find_executable(program),
          {_, 0} <- System.cmd(exe, args, stderr_to_stdout: true) do
       :ok
@@ -68,7 +71,7 @@ defmodule Orchestrator.ProblemReport do
 
   def open_command({:win32, _}, url) do
     # Encoded, so nothing along the way interprets the `&` and `%`.
-    script = "$ErrorActionPreference = 'Stop'; Start-Process '#{url}'"
+    script = "$ErrorActionPreference = 'Stop'; Start-Process '#{String.replace(url, "'", "''")}'"
     encoded = script |> :unicode.characters_to_binary(:utf8, {:utf16, :little}) |> Base.encode64()
     {"powershell.exe", ["-NoProfile", "-EncodedCommand", encoded]}
   end

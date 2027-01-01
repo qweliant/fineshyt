@@ -287,8 +287,11 @@
 <h3>2a. Open the gallery</h3>
 <p>
   Click <b>Gallery</b> at the top of the app to see the photos you've
-  imported. Click one to see it in full. You can search descriptions, moods,
-  tags, projects and file names, or narrow by kind of photo and stars.
+  imported. Click one to see it in full, with its description, tags and
+  scores next to it. You can search descriptions, moods,
+  tags, projects and file names, or narrow by project, collection, kind and
+  stars. The line under <b>Gallery</b> always says how many of your photos
+  you're looking at, and <b>Show all photos</b> brings the rest back.
 </p>
 
 <h3>2b. Click stars to rate</h3>
@@ -296,7 +299,7 @@
   Each photo has a row of five stars below it. Click 1 for "ugh,"
   click 5 for "this is exactly what I want more of." Anything in
   between is fine — the model uses the full 1–5 range as gradient,
-  not buckets.
+  not buckets. Click the same star again to clear it.
 </p>
 <div class="tip">
   <b>Don't overthink it.</b> Ratings aren't permanent — you can change
@@ -321,19 +324,25 @@
 <p>
   After you've rated 20 photos, fineshyt has enough signal to
   start ranking the unrated ones. Photos that fit your taste pattern
-  get a <b>MATCH</b> badge in the gallery; the badge means "based on
+  get a <b>MATCH</b> badge in the gallery, with a score out of 100; the badge means "based on
   what you liked, this one probably belongs in your keepers."
 </p>
 
 <p>
-  Use the filter chips at the top of the gallery to focus:
+  Photos closest to your taste come first. Use the menus at the top of the
+  gallery to focus:
 </p>
 <ul>
-  <li><b>All</b> — everything (default)</li>
-  <li><b>Match</b> — only the photos the model thinks you'd like</li>
-  <li><b>No match</b> — the rest, useful for spot-checking the model</li>
+  <li><b>Matches my taste</b> — only the photos the model thinks you'd like</li>
+  <li><b>Doesn't match</b> — the rest, useful for spot-checking the model</li>
+</ul>
+<p>
+  Below them, under <b>Tidy up</b>:
+</p>
+<ul>
   <li><b>Bursts</b> and <b>Copies</b> — near-identical shots, grouped together</li>
   <li><b>Rejected</b> — photos you turned down, in case you change your mind</li>
+  <li><b>No description</b> — photos that couldn't be described, to try again</li>
 </ul>
 
 <div class="note">
@@ -344,13 +353,11 @@
   many as you feel like.
 </div>
 
-<h3>3a. Override the model with Chef's Pick</h3>
+<h3>3a. Overrule it with a pick</h3>
 <p>
-  Sometimes the model is wrong. A photo you love doesn't get the MATCH
-  badge, or one you'd never publish does. Click <b>★ Chef's Pick</b>
-  on a photo to mark it as "this is a keeper regardless of what the
-  model thinks." Chef's Picks always count as matches, no matter the
-  numerical score.
+  Sometimes the model is wrong. A photo you love doesn't get the MATCH badge.
+  Click the <b>♥</b> under it to make it one of your picks. Picks always count
+  as matches, whatever the score says.
 </p>
 
 <hr/>
@@ -359,14 +366,20 @@
 <p>
   Photographers fire bursts. fineshyt notices when ten frames were
   taken within a few seconds of each other and look visually similar,
-  and groups them as a "burst." Open the <b>Bursts</b> tab in the gallery to
-  see each group with its suggested keeper marked. <b>Inspect</b> the frames
-  up close, or click <b>Keep best</b> to keep that one and reject the rest.
+  and groups them as a "burst." Open <b>Bursts</b> in the gallery and click
+  <b>Find bursts</b> to see each group with a suggested photo to keep, and why.
+  Click photos to choose which to keep, and <b>Look closer</b> to compare them
+  at full size or side by side. The button under each group says what will
+  happen, such as <b>Keep 1, reject 4</b>, and you can undo it.
+</p>
+<p>
+  <b>Copies</b>, next to it, does the same for photos saved more than once, with
+  names like <code>Beach copy.jpg</code>.
 </p>
 <p>
   Rejected photos don't get deleted from your hard drive — fineshyt
   only marks them so they don't clutter your gallery view. Changed your
-  mind? Click <b>Restore</b> in the <b>Rejected</b> tab.
+  mind? Click <b>Restore</b> under <b>Rejected</b>.
 </p>
 
 <hr/>
@@ -381,15 +394,48 @@
 
 <h3>5a. Assign a project</h3>
 <p>
-  Hover over a photo in the gallery and type a <b>project</b> name — anything
-  memorable like <code>amelia-and-josh-wedding</code>. To do many at once,
-  select them first. The <b>Projects</b> page shows each group together.
+  Click <b>Add to…</b> under a photo. Choose a <b>project</b>, or <b>New
+  project…</b> to type a name such as <code>amelia-and-josh-wedding</code>, and
+  click <b>Save</b>. To do many at once, tick the circle on each photo first. The
+  <b>Projects</b> page shows each group together.
 </p>
 
-<h3>5b. Export a project</h3>
+<h3>5b. Pick out a collection</h3>
 <p>
-  There's no export button in the app yet. If you run fineshyt from its
-  source code, this command in the <code>orchestrator</code> folder writes
+  A photo has one project, but it can be in as many <b>collections</b> as you
+  like. Use them for photos you've picked for a reason: some to print, some to
+  edit, your early work. Tick them in <b>Add to…</b>, or name a new one, and
+  click <b>Save</b>. Or open a collection and
+  click <b>+ Add photos</b>, then click the ones you want. They stay in their
+  project.
+</p>
+<p>
+  Click <b>edit</b> on a collection to say what it's for, and its page changes to
+  suit. <b>Prints</b> shows your photos framed and to scale, and adds an order
+  sheet when you export. There are also exhibitions, books, a blog or portfolio,
+  photos to edit, and photos for someone else to approve. You can switch at any
+  time without losing anything.
+</p>
+<p>
+  For prints, fineshyt goes by the original: its size in pixels and, for a JPEG,
+  how far it was compressed. Each print says how good it will look, and clicking
+  one shows the largest size that still prints well. RAW and TIFF files aren't
+  held back by compression. Neither are most JPEGs straight from a camera.
+</p>
+
+<h3>5c. Export</h3>
+<p>
+  Open a project or collection, or narrow down or select photos in the gallery,
+  and click <b>Export</b>. You get exactly the photos that are showing. Choose the <b>originals</b> to edit or print, or <b>small
+  JPEGs</b> for the web and email. fineshyt puts copies in a new folder and
+  never overwrites anything.
+</p>
+<p>
+  It tells you first if it can't reach some originals. Plug in the drive
+  they're on, then open the window again.
+</p>
+<p>
+  For developers: this command in the <code>orchestrator</code> folder writes
   web-ready copies and a <code>manifest.json</code> for a blog or portfolio.
   It needs <code>cwebp</code> installed:
 </p>

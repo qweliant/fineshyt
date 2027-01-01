@@ -31,7 +31,13 @@ const liveSocket = new LiveSocket("/live", Socket, {
   params: {_csrf_token: csrfToken},
   hooks: {...colocatedHooks},
   // So single-key shortcuts can ignore Cmd+1, Ctrl+P and the like.
-  metadata: {keydown: e => ({mod: e.metaKey || e.ctrlKey || e.altKey})},
+  metadata: {
+    keydown: e => ({
+      mod: e.metaKey || e.ctrlKey || e.altKey,
+      // So that typing an "x" in a text field doesn't reject the photo.
+      typing: !!e.target.closest?.("input:not([type=checkbox], [type=radio]), textarea, select"),
+    }),
+  },
 })
 
 // Show progress bar on live navigation and form submits

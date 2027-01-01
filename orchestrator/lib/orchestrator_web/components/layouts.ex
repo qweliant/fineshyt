@@ -73,7 +73,10 @@ defmodule OrchestratorWeb.Layouts do
   end
 
   @doc "The header on every light page: wordmark, navigation and flash messages."
-  attr :active, :atom, required: true, values: [:import, :gallery, :projects, :settings, :report]
+  attr :active, :atom,
+    required: true,
+    values: [:import, :gallery, :review, :projects, :collections, :settings, :report]
+
   attr :flash, :map, required: true
 
   def site_header(assigns) do
@@ -87,8 +90,9 @@ defmodule OrchestratorWeb.Layouts do
         <nav class="flex flex-wrap items-center gap-1 font-sans text-sm">
           <.nav_link to={~p"/"} active={@active == :import}>Import</.nav_link>
           <.nav_link to={~p"/gallery"} active={@active == :gallery}>Gallery</.nav_link>
-          <.nav_link to={~p"/review"}>Review</.nav_link>
+          <.nav_link to={~p"/review"} active={@active == :review}>Review</.nav_link>
           <.nav_link to={~p"/projects"} active={@active == :projects}>Projects</.nav_link>
+          <.nav_link to={~p"/collections"} active={@active == :collections}>Collections</.nav_link>
           <.nav_link to={~p"/settings"} active={@active == :settings}>Settings</.nav_link>
           <.link
             navigate={~p"/report"}
@@ -161,24 +165,24 @@ defmodule OrchestratorWeb.Layouts do
       <.flash
         id="client-error"
         kind={:error}
-        title={gettext("We can't find the internet")}
+        title={gettext("Fineshyt isn't answering")}
         phx-disconnected={show(".phx-client-error #client-error") |> JS.remove_attribute("hidden")}
         phx-connected={hide("#client-error") |> JS.set_attribute({"hidden", ""})}
         hidden
       >
-        {gettext("Attempting to reconnect")}
+        {gettext("Trying again")}
         <.icon name="hero-arrow-path" class="ml-1 size-3 motion-safe:animate-spin" />
       </.flash>
 
       <.flash
         id="server-error"
         kind={:error}
-        title={gettext("Something went wrong!")}
+        title={gettext("Something went wrong")}
         phx-disconnected={show(".phx-server-error #server-error") |> JS.remove_attribute("hidden")}
         phx-connected={hide("#server-error") |> JS.set_attribute({"hidden", ""})}
         hidden
       >
-        {gettext("Attempting to reconnect")}
+        {gettext("Trying again")}
         <.icon name="hero-arrow-path" class="ml-1 size-3 motion-safe:animate-spin" />
       </.flash>
     </div>

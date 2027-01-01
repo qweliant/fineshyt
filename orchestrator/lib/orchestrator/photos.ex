@@ -31,7 +31,7 @@ defmodule Orchestrator.Photos do
     * **Soft-delete lifecycle** — `delete_photo/1` (hard), `reject_photo/1`
       (soft), `restore_photo/1`, `empty_trash/0`
     * **Bulk** — `bulk_set_project/2`, `bulk_reject/1`
-    * **Cull / rate workflow** — `list_cull_queue/1`, `list_rate_queue/1`,
+    * **Cull / rate workflow** — `cull_queue_ids/0`, `rate_queue_ids/0`,
       `count_pending_cull/0`, `count_rated/0`, `count_rejected/0`
     * **Vibe scoring** — `tag_affinity_profile/0`, `vibe_score/2`
   """
@@ -109,6 +109,7 @@ defmodule Orchestrator.Photos do
       * `:stars` — `"5"`, `"4"`, `"3"` (that many or more), `"low"` (1–2),
         `"rated"` or `"unrated"`
       * `:project` — restrict to photos with this project name
+      * `:collection` — restrict to photos in the collection with this id
 
   ## Returns
 
@@ -159,6 +160,54 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
+  What `Orchestrator.Originals` needs of every photo that isn't rejected. Takes
+  what `list_photos/1` does to narrow them, `:ids`, and `:at_least` a number of
+  stars. In the order of the ids, the collection, or else `:sort`.
+  """
+  def list_for_export(opts) do
+    filter = opts[:filter] || :all
+
+    photos =
+      base_query(filter)
+      |> apply_filter(filter)
+      |> narrow(opts)
+      |> then(&if(opts[:sort], do: apply_sort(&1, opts[:sort]), else: order_by(&1, [p], p.id)))
+      |> select([p], struct(p, [:id, :source_path, :file_path]))
+      |> Repo.all()
+
+    cond do
+      opts[:ids] -> in_order(photos, opts[:ids])
+      opts[:collection] -> in_order(photos, collection_order(opts[:collection]))
+      opts[:sort] == :vibe_desc -> in_order(photos, rank_by_tags(opts, tag_affinity_profile()))
+      true -> photos
+    end
+  end
+
+  defp in_order(photos, ids) do
+    places = ids |> Enum.with_index() |> Map.new()
+    Enum.sort_by(photos, &places[&1.id])
+  end
+
+  defp collection_order(id) do
+    Repo.all(
+      from m in "collection_photos",
+        where: m.collection_id == ^id,
+        order_by: [m.position, m.id],
+        select: m.photo_id
+    )
+  end
+
+  @doc "Ids of the photos that `list_photos/1` would narrow to, the best liked tags first."
+  def rank_by_tags(opts, profile) do
+    list_for_vibe_ranking(opts)
+    |> Enum.sort_by(
+      fn {_id, tags, pref} -> {vibe_score_for_tags(tags, profile) || -1, pref || -1} end,
+      :desc
+    )
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  @doc """
   Lightweight projection of the filtered photo set for vibe ranking.
 
   Returns `{id, suggested_tags, preference_score}` tuples only — crucially NOT
@@ -175,6 +224,7 @@ defmodule Orchestrator.Photos do
     base_query(filter)
     |> apply_filter(filter)
     |> narrow(opts)
+    |> order_by([p], desc: p.id)
     |> select([p], {p.id, p.suggested_tags, p.preference_score})
     |> Repo.all()
   end
@@ -211,6 +261,9 @@ defmodule Orchestrator.Photos do
       60
   """
   def page_size, do: @page_size
+
+  @doc "Statuses of photos to show: everything but rejected ones."
+  def usable_statuses, do: @usable
 
   defp base_query(:failed), do: from(p in Photo, where: p.curation_status == "failed")
   defp base_query(:rejected), do: from(p in Photo, where: p.curation_status == "rejected")
@@ -251,9 +304,22 @@ defmodule Orchestrator.Photos do
   defp narrow(q, opts) do
     q
     |> apply_project_filter(opts[:project])
+    |> apply_collection(opts[:collection])
+    |> apply_ids(opts[:ids])
     |> apply_kind(opts[:kind])
     |> apply_stars(opts[:stars])
+    |> apply_stars(opts[:at_least])
     |> apply_search(opts[:search] || "")
+  end
+
+  defp apply_ids(q, nil), do: q
+  defp apply_ids(q, ids), do: where(q, [p], p.id in ^ids)
+
+  defp apply_collection(q, nil), do: q
+
+  defp apply_collection(q, id) do
+    members = from m in "collection_photos", where: m.collection_id == ^id, select: m.photo_id
+    where(q, [p], p.id in subquery(members))
   end
 
   defp apply_kind(q, nil), do: q
@@ -267,6 +333,10 @@ defmodule Orchestrator.Photos do
 
   defp apply_project_filter(q, nil), do: q
   defp apply_project_filter(q, ""), do: q
+
+  defp apply_project_filter(q, :none),
+    do: where(q, [p], is_nil(p.project) or p.project == "")
+
   defp apply_project_filter(q, p), do: where(q, [photo], photo.project == ^p)
 
   @doc """
@@ -298,10 +368,11 @@ defmodule Orchestrator.Photos do
   # Every word has to match, in any order and any field. Matching from the
   # start of a word keeps "cat" from finding "location".
   defp apply_search(q, search) do
-    search
-    |> String.downcase()
-    |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
-    |> Enum.reduce(q, fn word, q ->
+    words = search |> String.downcase() |> String.split(~r/[^\p{L}\p{N}]+/u, trim: true)
+    # Only punctuation finds nothing, rather than everything.
+    q = if words == [] and String.trim(search) != "", do: where(q, false), else: q
+
+    Enum.reduce(words, q, fn word, q ->
       starts_word = "% #{singular(word)}%"
 
       # "7523" should find DSC7523, where the number doesn't start a word.
@@ -342,18 +413,19 @@ defmodule Orchestrator.Photos do
     end
   end
 
-  defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at)
+  # By id in the end, or photos that tie could be on two pages, or none.
+  defp apply_sort(q, :newest), do: order_by(q, [p], desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :rating_desc),
-    do: order_by(q, [p], desc_nulls_last: p.user_rating, desc: p.inserted_at)
+    do: order_by(q, [p], desc_nulls_last: p.user_rating, desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :preference_desc),
-    do: order_by(q, [p], desc_nulls_last: p.preference_score, desc: p.inserted_at)
+    do: order_by(q, [p], desc_nulls_last: p.preference_score, desc: p.inserted_at, desc: p.id)
 
   defp apply_sort(q, :preference_asc),
-    do: order_by(q, [p], asc_nulls_last: p.preference_score, desc: p.inserted_at)
+    do: order_by(q, [p], asc_nulls_last: p.preference_score, desc: p.inserted_at, desc: p.id)
 
-  defp apply_sort(q, _), do: order_by(q, [p], desc: p.inserted_at)
+  defp apply_sort(q, _), do: order_by(q, [p], desc: p.inserted_at, desc: p.id)
 
   defp paginate(q, :all), do: q
 
@@ -415,6 +487,9 @@ defmodule Orchestrator.Photos do
     * `Ecto.NoResultsError` if the photo does not exist.
   """
   def get_photo!(id), do: Repo.get!(Photo, id)
+
+  @doc "Whether the photo is still there. Emptying Rejected deletes them for good."
+  def exists?(id), do: Repo.exists?(from p in Photo, where: p.id == ^id)
 
   @doc """
   Set the user's 1–5 star rating on a photo.
@@ -672,22 +747,32 @@ defmodule Orchestrator.Photos do
     :ok
   end
 
+  # Everything but the embedding: decoding thousands of those is slow.
+  @group_fields Photo.__schema__(:fields) -- [:clip_embedding]
+
   @doc """
-  Return burst groups for the gallery — each group is a list of photos,
+  Return burst groups for `/duplicates` — each group is a list of photos,
   ordered so the sharpest frame comes first.
 
   ## Returns
 
     * `[{group_id, [%Photo{}, ...]}]` — list of `{group_id, photos}` tuples,
-      sorted by group_id. Within each group, photos are ordered by
-      `sharpness_score DESC`.
+      sorted by group_id. Within each group, photos are ordered by sharpness,
+      then exposure, preference and technical score, highest first.
   """
   def list_burst_groups do
     photos =
       Repo.all(
         from p in Photo,
           where: not is_nil(p.burst_group) and p.curation_status in @usable,
-          order_by: [asc: p.burst_group, desc: p.sharpness_score]
+          order_by: [
+            asc: p.burst_group,
+            desc: p.sharpness_score,
+            desc: p.exposure_score,
+            desc: p.preference_score,
+            desc: p.technical_score
+          ],
+          select: struct(p, ^@group_fields)
       )
 
     photos
@@ -700,47 +785,39 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Clear `burst_group` on every member of the given group. Used by the gallery's
-  "Not a Burst" button to dismiss a false-positive burst (most often a batch
-  of film scans that the visual+temporal heuristic mistakes for a digital
-  burst). The photos themselves are untouched — only the grouping is cleared,
-  so they reappear as ordinary gallery rows.
+  Take photos out of their burst (`:burst_group`) or set of copies
+  (`:dup_group`), because that group has been decided. The photos stay.
   """
-  def clear_burst_group(group_id) when is_integer(group_id) do
-    {n, _} =
-      from(p in Photo, where: p.burst_group == ^group_id)
-      |> Repo.update_all(set: [burst_group: nil])
-
-    {:ok, n}
+  def ungroup(field, ids) when field in [:burst_group, :dup_group] do
+    Repo.update_all(from(p in Photo, where: p.id in ^ids), set: [{field, nil}])
+    :ok
   end
 
   @doc """
-  Clear `burst_group` on a specific list of photo ids. Used by the survey
-  UI when the user explicitly picks N keepers from a burst — the kept frames
-  exit the burst pool entirely (so the resolved group disappears), while
-  any unlisted member stays grouped (caller usually rejects those first).
+  Undo a decision about groups: put the photos in `groups` (group id => photo
+  ids) back in them, and restore the `rejected` ones.
+
+  Returns how many of `rejected` couldn't be restored because they were deleted
+  since.
   """
-  def clear_burst_group_for_photos(ids) when is_list(ids) do
-    {n, _} =
-      from(p in Photo, where: p.id in ^ids)
-      |> Repo.update_all(set: [burst_group: nil])
+  def undo_groups(field, groups, rejected) when field in [:burst_group, :dup_group] do
+    {:ok, missing} =
+      Repo.transaction(fn ->
+        for {group_id, ids} <- groups do
+          Repo.update_all(from(p in Photo, where: p.id in ^ids), set: [{field, group_id}])
+        end
 
-    {:ok, n}
-  end
+        # A row is gone once the trash is emptied, which restore_photo/1 can't take.
+        rejected_query =
+          from p in Photo, where: p.id in ^rejected and p.curation_status == "rejected"
 
-  @doc """
-  Clear `dup_group` on every member of the given group. Parallel to
-  `clear_burst_group/1` for the Copies tab's "Not Duplicates" dismiss
-  button. Useful when the filename heuristic matched but the user
-  recognises them as legitimately distinct photos that just happen to
-  share a generic stem.
-  """
-  def clear_dup_group(group_id) when is_integer(group_id) do
-    {n, _} =
-      from(p in Photo, where: p.dup_group == ^group_id)
-      |> Repo.update_all(set: [dup_group: nil])
+        Enum.each(Repo.all(from p in rejected_query, select: p.id), &restore_photo/1)
 
-    {:ok, n}
+        usable = from p in Photo, where: p.id in ^rejected and p.curation_status in @usable
+        length(rejected) - Repo.aggregate(usable, :count)
+      end)
+
+    missing
   end
 
   @doc """
@@ -899,18 +976,19 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Return dup groups for the gallery — each group is a list of photos with
+  Return dup groups for `/duplicates` — each group is a list of photos with
   the "keeper" first, then siblings ordered by (filename has copy suffix,
   rating desc, inserted_at desc).
 
-  The list shape mirrors `list_burst_groups/0` exactly so the gallery
-  template can reuse the same iteration shape.
+  The list shape mirrors `list_burst_groups/0` exactly, so the page can treat
+  both the same.
   """
   def list_dup_groups do
     photos =
       Repo.all(
         from p in Photo,
-          where: not is_nil(p.dup_group) and p.curation_status in @usable
+          where: not is_nil(p.dup_group) and p.curation_status in @usable,
+          select: struct(p, ^@group_fields)
       )
 
     photos
@@ -1187,64 +1265,25 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Fetch the cull queue — photos in the library but
-  not yet rated or rejected by the user.
-
-  Returned oldest first (FIFO) so the queue drains predictably as the user
-  works through it in the loupe view.
-
-  ## Parameters
-
-    * `opts` — keyword list:
-      * `:limit` — max rows returned (default `500`).
-
-  ## Returns
-
-    * `[%Photo{}]`
-
-  ## Examples
-
-      Orchestrator.Photos.list_cull_queue(limit: 50)
+  Ids of the photos still to be rated or rejected, the likeliest favourites
+  first. Just ids, because the queue can hold the whole library.
   """
-  def list_cull_queue(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 500)
-
+  def cull_queue_ids do
     Repo.all(
       from p in Photo,
         where: p.curation_status in @usable and is_nil(p.user_rating),
         order_by: [desc_nulls_last: p.preference_score, desc: p.inserted_at],
-        limit: ^limit
+        select: p.id
     )
   end
 
-  @doc """
-  Fetch the rate queue — photos already given a user rating.
-
-  Sorted ascending by `user_rating` so the user re-examines borderline
-  1★/2★ shots first. Used in the loupe view's `:rate` mode for the second
-  pass after culling.
-
-  ## Parameters
-
-    * `opts` — keyword list:
-      * `:limit` — max rows returned (default `500`).
-
-  ## Returns
-
-    * `[%Photo{}]`
-
-  ## Examples
-
-      Orchestrator.Photos.list_rate_queue()
-  """
-  def list_rate_queue(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 500)
-
+  @doc "Ids of the rated photos, lowest rating first."
+  def rate_queue_ids do
     Repo.all(
       from p in Photo,
         where: p.curation_status in @usable and not is_nil(p.user_rating),
         order_by: [asc: p.user_rating, desc: p.inserted_at],
-        limit: ^limit
+        select: p.id
     )
   end
 
