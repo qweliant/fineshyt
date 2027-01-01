@@ -11,6 +11,8 @@ class Original(BaseModel):
     format: str
     bits: int | None = None
     profile: str | None = None
+    # Size of the file, which shows how hard a JPEG was compressed.
+    bytes: int | None = None
 
 
 class ConvertResponse(BaseModel):

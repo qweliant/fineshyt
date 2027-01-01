@@ -113,7 +113,7 @@ def work(photo):
 db = sqlite3.connect(DB if args.write else f"file:{DB}?mode=ro", uri=not args.write, timeout=30)
 photos = db.execute(
     "select id, file_path, source_path, captured_at from photos "
-    "where original is null and curation_status in ('pending','complete','failed') order by id").fetchall()
+    "where (original is null or json_extract(original, '$.bytes') is null) and curation_status in ('pending','complete','failed') order by id").fetchall()
 print(f"{len(photos)} photos to do, {sum(map(len, files.values()))} files in {args.folder}", flush=True)
 
 rows, left, kinds = [], collections.defaultdict(list), collections.Counter()
@@ -140,5 +140,5 @@ elif rows:
     with sqlite3.connect(backup) as copy:
         db.backup(copy)
     with db:
-        db.executemany("update photos set source_path = ?, original = ? where id = ? and original is null", rows)
+        db.executemany("update photos set source_path = ?, original = ? where id = ?", rows)
     print(f"\nSaved. The database from before is at {backup}")

@@ -208,7 +208,7 @@ defmodule OrchestratorWeb.CollectionTools do
 
   defp original_details(assigns) do
     largest = Print.largest(assigns.print, assigns.original)
-    assigns = assign(assigns, largest: largest)
+    assigns = assign(assigns, largest: largest, limit: Print.limit(assigns.original))
 
     ~H"""
     <div class="mt-3 rounded-2xl bg-cinna-soft px-4 py-3">
@@ -219,11 +219,13 @@ defmodule OrchestratorWeb.CollectionTools do
         {Print.ppi(@print, @original)} pixels per inch from {Original.describe(@original)}
       </p>
       <p class="mt-2 text-xs">
-        {if @largest,
-          do: "Prints well up to #{Print.size_name(@largest)}.",
-          else: "Too small to print well at any size."}
-        <span :if={!Original.lossless?(@original)}>
-          A {Original.format_name(@original)} can be good, not best. For that, use the RAW or a TIFF.
+        {cond do
+          @largest -> "Prints well up to #{Print.size_name(@largest)}."
+          @limit == :fair -> "This file is too compressed to print well."
+          true -> "Too small to print well at any size."
+        end}
+        <span :if={@limit == :good}>
+          It's a compressed {Original.format_name(@original)}, so fine detail may look a little rough.
         </span>
         <span :if={@original.format == "raw"}>Develop it to a TIFF before sending it to print.</span>
       </p>

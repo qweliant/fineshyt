@@ -153,7 +153,13 @@ defmodule Orchestrator.Workers.ConversionWorker do
       do:
         Original.read(file_path) ||
           Original.new(
-            converted && %{converted | "format" => "raw", "bits" => nil, "profile" => nil}
+            converted &&
+              Map.merge(converted, %{
+                "format" => "raw",
+                "bits" => nil,
+                "profile" => nil,
+                "bytes" => nil
+              })
           ),
       else: Original.new(converted)
   end

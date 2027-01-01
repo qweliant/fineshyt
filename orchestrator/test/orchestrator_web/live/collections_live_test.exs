@@ -284,7 +284,17 @@ defmodule OrchestratorWeb.CollectionsLiveTest do
       at = &Print.quality(%{print | size: &1}, &2)
 
       assert for(s <- [:"8x12", :"16x24", :"24x36"], do: at.(s, tiff)) == [:best, :good, :fair]
-      assert at.(:"8x12", jpeg) == :good
+      # 72 MB of pixels: no loss to see, some, and a lot. Good if it isn't known.
+      for {bytes, quality} <- [
+            {9_000_000, :best},
+            {2_000_000, :good},
+            {900_000, :fair},
+            {nil, :good}
+          ],
+          do: assert(at.(:"8x12", %{jpeg | bytes: bytes}) == quality)
+
+      assert at.(:"24x36", %{jpeg | bytes: 9_000_000}) == :fair
+      assert Print.largest(print, %{jpeg | bytes: 900_000}) == nil
       assert at.(:"8x12", %{tiff | width: 800, height: 1200}) == :low
       assert at.(:"8x12", nil) == :unknown
       assert Print.largest(print, tiff) == :"20x30"

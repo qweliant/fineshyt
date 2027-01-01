@@ -116,7 +116,8 @@ def test_originals_are_described(tmp_path, monkeypatch):
 
     jpg = tmp_path / "a.jpg"
     Image.new("RGB", (60, 40)).save(jpg, exif=tag)
-    assert describe(jpg, ".jpg").model_dump(exclude_none=True) == expected | {"format": "jpeg"}
+    expected |= {"format": "jpeg", "bytes": jpg.stat().st_size}
+    assert describe(jpg, ".jpg").model_dump(exclude_none=True) == expected
 
     Image.new("I;16", (30, 20)).save(path)
     assert describe(path, ".tif").bits == 16
@@ -144,3 +145,4 @@ def test_a_raw_is_described_as_seen(tmp_path):
     original = describe(path, ".dng")
     assert (original.width, original.height) == (480, 640)
     assert (original.format, original.bits) == ("raw", 14)
+    assert original.bytes == path.stat().st_size

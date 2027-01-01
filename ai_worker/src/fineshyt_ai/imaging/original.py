@@ -1,6 +1,6 @@
 """What an original file holds, to work out how large it can be printed."""
 
-from io import BytesIO
+from io import SEEK_END, BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
@@ -14,12 +14,16 @@ _SIDEWAYS = {5, 6, 7, 8}
 
 
 def describe(fp: BinaryIO | Path, ext: str) -> Original | None:
-    """Read size, format, bit depth and color profile without decoding pixels.
+    """Read dimensions, file size, format, bit depth and color profile without decoding pixels.
 
     None if it can't be read: a photo is still worth importing without this.
     """
     try:
-        return _raw(fp) if ext in RAW_EXTS else _image(fp)
+        size = fp.stat().st_size if isinstance(fp, Path) else fp.seek(0, SEEK_END)
+        if not isinstance(fp, Path):
+            fp.seek(0)
+        original = _raw(fp) if ext in RAW_EXTS else _image(fp)
+        return original.model_copy(update={"bytes": size})
     except Exception:
         return None
 

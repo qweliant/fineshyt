@@ -23,11 +23,12 @@ defmodule Orchestrator.Photos.Original do
     field :format, :string
     field :bits, :integer
     field :profile, :string
+    field :bytes, :integer
   end
 
   def changeset(original, attrs) do
     original
-    |> cast(attrs, [:width, :height, :format, :bits, :profile])
+    |> cast(attrs, [:width, :height, :format, :bits, :profile, :bytes])
     |> validate_required([:width, :height, :format])
     |> validate_number(:width, greater_than: 0)
     |> validate_number(:height, greater_than: 0)
@@ -57,6 +58,16 @@ defmodule Orchestrator.Photos.Original do
 
   @doc "Whether the format keeps everything. A JPEG threw some away to be small."
   def lossless?(%__MODULE__{format: format}), do: format not in ["jpeg", "webp", "gif"]
+
+  @doc """
+  How many times smaller the file is than its pixels, at 3 bytes each. `nil` for
+  formats that lose nothing by it, or if the file's size isn't known.
+  """
+  def compression(%__MODULE__{bytes: bytes} = original) when is_integer(bytes) and bytes > 0 do
+    if not lossless?(original), do: 3 * original.width * original.height / bytes
+  end
+
+  def compression(_), do: nil
 
   @doc ~S|For people: "6000 × 4000 TIFF, 16-bit, Adobe RGB (1998)".|
   def describe(%__MODULE__{} = original) do

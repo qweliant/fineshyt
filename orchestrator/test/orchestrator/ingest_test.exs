@@ -50,7 +50,7 @@ defmodule Orchestrator.IngestTest do
 
   test "a photo is converted by path, or uploaded if Python can't see it",
        %{tmp_dir: dir} = ctx do
-    original = %{"width" => 60, "height" => 40, "format" => "tiff", "bits" => 16}
+    original = %{"width" => 60, "height" => 40, "format" => "tiff", "bits" => 16, "bytes" => 9}
     body = %{"jpeg_path" => ctx.jpeg, "captured_at" => "2020-05-05T09:00:00"}
     ok = {200, Map.put(body, "original", original)}
     test = self()
@@ -77,7 +77,7 @@ defmodule Orchestrator.IngestTest do
     assert [%{captured_at: ~N[2020-05-05 09:00:00], original: kept}] =
              Orchestrator.Repo.all(Photo)
 
-    assert %{width: 60, height: 40, format: "tiff", bits: 16} = kept
+    assert %{width: 60, height: 40, format: "tiff", bits: 16, bytes: 9} = kept
 
     Orchestrator.Repo.delete_all(Photo)
     assert :ok = perform_job(ConversionWorker, %{"file_path" => unseen, "ref" => "ref"})

@@ -442,7 +442,7 @@ defmodule OrchestratorWeb.PhotoComponents do
 
   defp prints_up_to(original) do
     case Print.largest(struct!(Print, Print.root()), original) do
-      nil -> "Too small to print well."
+      nil -> "Too small or too compressed to print well."
       size -> "Prints well up to #{Print.size_name(size)}."
     end
   end

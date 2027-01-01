@@ -108,16 +108,32 @@ defmodule Orchestrator.Collections.Print do
   @doc """
   `:best`, `:good`, `:fair` or `:low`, or `:unknown` without the original.
 
-  The size decides, up to what the kind of file allows: a JPEG has lost detail
-  and smooth tones that no number of pixels brings back, so it's at most good.
+  The pixels decide, up to what the file's compression allows.
   """
   def quality(_print, nil), do: :unknown
 
   def quality(print, %Original{} = original) do
     ppi = ppi(print, original)
-    {quality, _} = Enum.find(@qualities, fn {_, least} -> ppi >= least end)
-    if quality == :best and not Original.lossless?(original), do: :good, else: quality
+    {by_pixels, _} = Enum.find(@qualities, fn {_, least} -> ppi >= least end)
+    Enum.max_by([by_pixels, limit(original)], &rank/1)
   end
+
+  @doc """
+  The best a file can print, however small. RAW, TIFF and PNG lose nothing. For
+  a JPEG it's how far it was compressed, by the usual guide, the JPEG FAQ: up to
+  20 times smaller shows no loss, and 30 to 50 small to moderate flaws.
+  """
+  def limit(%Original{} = original) do
+    case {Original.lossless?(original), Original.compression(original)} do
+      {true, _} -> :best
+      {_, nil} -> :good
+      {_, times} when times <= 20 -> :best
+      {_, times} when times <= 50 -> :good
+      _ -> :fair
+    end
+  end
+
+  defp rank(quality), do: Enum.find_index(@qualities, &(elem(&1, 0) == quality))
 
   @doc "The largest size the original prints well at, or `nil` if none."
   def largest(print, original) do
