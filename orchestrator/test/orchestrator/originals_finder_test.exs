@@ -78,6 +78,25 @@ defmodule Orchestrator.OriginalsFinderTest do
     assert source(there) == there.source_path
   end
 
+  test "reads the details of originals it already knew", %{tmp_dir: dir} do
+    original = %{"width" => 60, "height" => 40, "format" => "tiff"}
+    FakeAiWorker.start(%{"/api/v1/exif" => {200, %{"original" => original}}})
+    known = photo("a", %{source_path: file(dir, "a.tif")})
+
+    assert %{state: :done, total: 0} = search(dir)
+    assert %{width: 60, format: "tiff"} = Photos.get_photo!(known.id).original
+  end
+
+  test "an empty file is never the original", %{tmp_dir: dir} do
+    file(dir, "a.tif", "")
+    nef = file(dir, "a.nef")
+    dates(%{})
+    photo = photo("a")
+
+    assert %{found: 1} = search(dir)
+    assert source(photo) == nef
+  end
+
   test "a photo whose file moved is found again", %{tmp_dir: dir} do
     moved = photo("a", %{source_path: "/unplugged/a.tif"})
     path = file(dir, "new place/a.tif")

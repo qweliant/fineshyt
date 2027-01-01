@@ -7,6 +7,9 @@ defmodule Orchestrator.OriginalsFinder do
   known, the file's has to agree, since cameras start their numbers over. If
   several files could be the one and nothing tells them apart, the photo is
   left alone and counted as unsure. Only reads from the folder.
+
+  Also reads the size and type of originals whose place is known but that were
+  imported before those were kept.
   """
 
   use GenServer
@@ -94,13 +97,13 @@ defmodule Orchestrator.OriginalsFinder do
   # ── searching ─────────────────────────────────────────────────────────────
 
   defp run(folder, report) do
-    photos =
+    {known, photos} =
       Repo.all(
         from p in Photo,
           where: p.curation_status in ^Photos.usable_statuses(),
-          select: struct(p, [:id, :file_path, :source_path, :captured_at])
+          select: struct(p, [:id, :file_path, :source_path, :captured_at, :original])
       )
-      |> Enum.reject(&(&1.source_path && File.regular?(&1.source_path)))
+      |> Enum.split_with(&(&1.source_path && File.regular?(&1.source_path)))
 
     report.(%{total: length(photos)})
     files = index(folder)
@@ -121,9 +124,24 @@ defmodule Orchestrator.OriginalsFinder do
         {:cont, counts}
     end)
     |> case do
-      :not_ready -> :not_ready
-      counts -> report.(counts) && :done
+      :not_ready ->
+        :not_ready
+
+      counts ->
+        report.(counts)
+        describe(known)
+        :done
     end
+  end
+
+  defp describe(photos) do
+    photos
+    |> Enum.filter(&is_nil(&1.original))
+    |> Task.async_stream(&{&1.id, Original.read(&1.source_path)},
+      max_concurrency: 4,
+      timeout: :infinity
+    )
+    |> Enum.each(fn {:ok, {id, original}} -> original && Photos.set_original(id, original) end)
   end
 
   defp save(photo, {:found, path}) do
@@ -218,7 +236,12 @@ defmodule Orchestrator.OriginalsFinder do
   # `Path.wildcard/1`, which gives brackets in folder names a meaning.
   defp index(folder) do
     uploads = Path.expand(Orchestrator.Uploads.dir())
-    [folder] |> files(uploads, []) |> Enum.group_by(&stem/1)
+
+    [folder]
+    |> files(uploads, [])
+    # A copy that was cut short can leave an empty file behind.
+    |> Enum.reject(&match?({:ok, %{size: 0}}, File.stat(&1)))
+    |> Enum.group_by(&stem/1)
   end
 
   defp files([], _skip, found), do: found

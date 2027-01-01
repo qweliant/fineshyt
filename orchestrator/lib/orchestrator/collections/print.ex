@@ -29,7 +29,11 @@ defmodule Orchestrator.Collections.Print do
   @mats [0, 1, 2, 3, 4]
   @frame_width 0.75
 
-  # Pixels per inch it takes, best first.
+  # Pixels per inch it takes, best first. This is the usual rule at photo labs:
+  # 300 is the standard for prints held in the hand, and labs' minimums are
+  # mostly 100 to 200. It follows from what a 20/20 eye can tell apart, one
+  # arcminute, or 3438 / distance in inches: 300 is for 11 inches away, 200 for
+  # 17 and 150 for 23.
   @qualities [best: 300, good: 200, fair: 150, low: 0]
 
   @type t :: %__MODULE__{}
