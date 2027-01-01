@@ -20,7 +20,7 @@ defmodule Orchestrator.Workers.BurstDetectionWorker do
     3. Flatten the returned groups into `{photo_id, group_id}` assignments
        and write via `Photos.assign_burst_groups/1`.
     4. Broadcast `{:burst_detection_complete, n_groups}` on `"photo_updates"`
-       so the gallery refreshes.
+       so `/duplicates` refreshes.
   """
 
   use Oban.Worker,

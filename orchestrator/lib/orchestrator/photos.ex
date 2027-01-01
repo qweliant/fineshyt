@@ -722,22 +722,32 @@ defmodule Orchestrator.Photos do
     :ok
   end
 
+  # Everything but the embedding: decoding thousands of those is slow.
+  @group_fields Photo.__schema__(:fields) -- [:clip_embedding]
+
   @doc """
-  Return burst groups for the gallery — each group is a list of photos,
+  Return burst groups for `/duplicates` — each group is a list of photos,
   ordered so the sharpest frame comes first.
 
   ## Returns
 
     * `[{group_id, [%Photo{}, ...]}]` — list of `{group_id, photos}` tuples,
-      sorted by group_id. Within each group, photos are ordered by
-      `sharpness_score DESC`.
+      sorted by group_id. Within each group, photos are ordered by sharpness,
+      then exposure, preference and technical score, highest first.
   """
   def list_burst_groups do
     photos =
       Repo.all(
         from p in Photo,
           where: not is_nil(p.burst_group) and p.curation_status in @usable,
-          order_by: [asc: p.burst_group, desc: p.sharpness_score]
+          order_by: [
+            asc: p.burst_group,
+            desc: p.sharpness_score,
+            desc: p.exposure_score,
+            desc: p.preference_score,
+            desc: p.technical_score
+          ],
+          select: struct(p, ^@group_fields)
       )
 
     photos
@@ -750,47 +760,39 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Clear `burst_group` on every member of the given group. Used by the gallery's
-  "Not a Burst" button to dismiss a false-positive burst (most often a batch
-  of film scans that the visual+temporal heuristic mistakes for a digital
-  burst). The photos themselves are untouched — only the grouping is cleared,
-  so they reappear as ordinary gallery rows.
+  Take photos out of their burst (`:burst_group`) or set of copies
+  (`:dup_group`), because that group has been decided. The photos stay.
   """
-  def clear_burst_group(group_id) when is_integer(group_id) do
-    {n, _} =
-      from(p in Photo, where: p.burst_group == ^group_id)
-      |> Repo.update_all(set: [burst_group: nil])
-
-    {:ok, n}
+  def ungroup(field, ids) when field in [:burst_group, :dup_group] do
+    Repo.update_all(from(p in Photo, where: p.id in ^ids), set: [{field, nil}])
+    :ok
   end
 
   @doc """
-  Clear `burst_group` on a specific list of photo ids. Used by the survey
-  UI when the user explicitly picks N keepers from a burst — the kept frames
-  exit the burst pool entirely (so the resolved group disappears), while
-  any unlisted member stays grouped (caller usually rejects those first).
+  Undo a decision about groups: put the photos in `groups` (group id => photo
+  ids) back in them, and restore the `rejected` ones.
+
+  Returns how many of `rejected` couldn't be restored because they were deleted
+  since.
   """
-  def clear_burst_group_for_photos(ids) when is_list(ids) do
-    {n, _} =
-      from(p in Photo, where: p.id in ^ids)
-      |> Repo.update_all(set: [burst_group: nil])
+  def undo_groups(field, groups, rejected) when field in [:burst_group, :dup_group] do
+    {:ok, missing} =
+      Repo.transaction(fn ->
+        for {group_id, ids} <- groups do
+          Repo.update_all(from(p in Photo, where: p.id in ^ids), set: [{field, group_id}])
+        end
 
-    {:ok, n}
-  end
+        # A row is gone once the trash is emptied, which restore_photo/1 can't take.
+        rejected_query =
+          from p in Photo, where: p.id in ^rejected and p.curation_status == "rejected"
 
-  @doc """
-  Clear `dup_group` on every member of the given group. Parallel to
-  `clear_burst_group/1` for the Copies tab's "Not Duplicates" dismiss
-  button. Useful when the filename heuristic matched but the user
-  recognises them as legitimately distinct photos that just happen to
-  share a generic stem.
-  """
-  def clear_dup_group(group_id) when is_integer(group_id) do
-    {n, _} =
-      from(p in Photo, where: p.dup_group == ^group_id)
-      |> Repo.update_all(set: [dup_group: nil])
+        Enum.each(Repo.all(from p in rejected_query, select: p.id), &restore_photo/1)
 
-    {:ok, n}
+        usable = from p in Photo, where: p.id in ^rejected and p.curation_status in @usable
+        length(rejected) - Repo.aggregate(usable, :count)
+      end)
+
+    missing
   end
 
   @doc """
@@ -949,18 +951,19 @@ defmodule Orchestrator.Photos do
   end
 
   @doc """
-  Return dup groups for the gallery — each group is a list of photos with
+  Return dup groups for `/duplicates` — each group is a list of photos with
   the "keeper" first, then siblings ordered by (filename has copy suffix,
   rating desc, inserted_at desc).
 
-  The list shape mirrors `list_burst_groups/0` exactly so the gallery
-  template can reuse the same iteration shape.
+  The list shape mirrors `list_burst_groups/0` exactly, so the page can treat
+  both the same.
   """
   def list_dup_groups do
     photos =
       Repo.all(
         from p in Photo,
-          where: not is_nil(p.dup_group) and p.curation_status in @usable
+          where: not is_nil(p.dup_group) and p.curation_status in @usable,
+          select: struct(p, ^@group_fields)
       )
 
     photos
